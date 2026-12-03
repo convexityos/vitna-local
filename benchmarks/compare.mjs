@@ -28,6 +28,7 @@ function parseArgs(argv) {
     pages: 100,
     concurrency: 16,
     runs: 3,
+    mode: "out",
     jsonOut: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -37,13 +38,17 @@ function parseArgs(argv) {
     else if (a === "--pages" && argv[i + 1]) opts.pages = Math.max(1, Number(argv[++i]));
     else if (a === "--concurrency" && argv[i + 1]) opts.concurrency = Math.max(1, Number(argv[++i]));
     else if (a === "--runs" && argv[i + 1]) opts.runs = Math.max(1, Number(argv[++i]));
+    else if (a === "--mode" && argv[i + 1]) opts.mode = argv[++i];
     else if (a === "--json" && argv[i + 1]) opts.jsonOut = argv[++i];
     else if (a === "-h" || a === "--help") {
       console.log(
-        "Usage: node compare.mjs [--vitna-bin PATH] [--firecrawl-bin PATH] [--pages 100] [--concurrency 16] [--runs 3] [--json OUT.json]",
+        "Usage: node compare.mjs [--vitna-bin PATH] [--firecrawl-bin PATH] [--pages 100] [--concurrency 16] [--runs 3] [--mode out|json] [--json OUT.json]",
       );
       process.exit(0);
     }
+  }
+  if (opts.mode !== "out" && opts.mode !== "json") {
+    throw new Error(`Invalid --mode '${opts.mode}': expected 'out' or 'json'`);
   }
   return opts;
 }
@@ -139,31 +144,58 @@ function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-async function runVitnaCrawl(bin, baseUrl, pages, concurrency) {
+function isCleanMarkdown(txt) {
+  return (
+    txt.includes("# Module ") &&
+    txt.includes("| Metric | Value |") &&
+    txt.includes("pub fn module_") &&
+    !txt.includes("Pricing") &&
+    !txt.includes("Accept all cookies") &&
+    !txt.includes("Copyright 2026 Benchmark Fixture")
+  );
+}
+
+async function runVitnaCrawl(bin, baseUrl, pages, concurrency, mode) {
+  const args = [
+    "crawl",
+    `${baseUrl}/docs/page-0`,
+    "--limit",
+    String(pages),
+    "--concurrency",
+    String(concurrency),
+    "--entire-domain",
+    "--include",
+    "^/docs/page-",
+    "--browser",
+    "never",
+  ];
+  if (mode === "json") {
+    const t0 = performance.now();
+    const { stdout } = await execFileAsync(bin, args, { maxBuffer: 64 * 1024 * 1024, timeout: 180_000 });
+    const wallMs = performance.now() - t0;
+    const parsed = JSON.parse(stdout);
+    const list = parsed.pages || [];
+    let totalBytes = 0;
+    let cleanCount = 0;
+    for (const p of list) {
+      const md = p.markdown || p.content || "";
+      totalBytes += Buffer.byteLength(md, "utf8");
+      if (isCleanMarkdown(md)) cleanCount += 1;
+    }
+    return {
+      wallMs: Number(wallMs.toFixed(2)),
+      pagesCrawled: list.length,
+      cleanPages: cleanCount,
+      totalBytes,
+    };
+  }
   const outDir = mkdtempSync(join(tmpdir(), "vitna-bench-out-"));
   try {
     const t0 = performance.now();
-    await execFileAsync(
-      bin,
-      [
-        "crawl",
-        `${baseUrl}/docs/page-0`,
-        "--limit",
-        String(pages),
-        "--concurrency",
-        String(concurrency),
-        "--entire-domain",
-        "--include",
-        "^/docs/page-",
-        "--browser",
-        "never",
-        "--sitemap",
-        "skip",
-        "--out",
-        outDir,
-      ],
-      { maxBuffer: 64 * 1024 * 1024, timeout: 180_000 },
-    );
+    await execFileAsync(bin, [...args, "--out", outDir], {
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 180_000,
+    });
     const wallMs = performance.now() - t0;
     const mdFiles = readdirSync(outDir).filter((f) => f.endsWith(".md"));
     let totalBytes = 0;
@@ -171,11 +203,7 @@ async function runVitnaCrawl(bin, baseUrl, pages, concurrency) {
     for (const f of mdFiles) {
       const txt = readFileSync(join(outDir, f), "utf8");
       totalBytes += Buffer.byteLength(txt, "utf8");
-      const hasHeading = txt.includes("# Module ");
-      const hasCode = txt.includes("pub fn module_");
-      const noCookie = !txt.includes("Accept all cookies");
-      const noFooter = !txt.includes("Copyright 2026 Benchmark Fixture");
-      if (hasHeading && hasCode && noCookie && noFooter) cleanCount += 1;
+      if (isCleanMarkdown(txt)) cleanCount += 1;
     }
     return {
       wallMs: Number(wallMs.toFixed(2)),
@@ -214,31 +242,94 @@ async function runVitnaSafetyCheck(bin, baseUrl) {
   };
 }
 
-async function runFirecrawlCrawl(bin, baseUrl, pages) {
+async function runFirecrawlCrawl(bin, baseUrl, pages, concurrency, mode) {
+  const args = [
+    "crawl",
+    `${baseUrl}/docs/page-0`,
+    "--limit",
+    String(pages),
+    "--concurrency",
+    String(concurrency),
+    "--entire-domain",
+    "--include",
+    "^/docs/page-",
+    "--browser",
+    "never",
+  ];
+  const env = { ...process.env, FIRECRAWL_CLOUD: "off" };
+  if (mode === "json") {
+    const t0 = performance.now();
+    const { stdout } = await execFileAsync(bin, args, {
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 180_000,
+      env,
+    });
+    const wallMs = performance.now() - t0;
+    const parsed = JSON.parse(stdout);
+    const list = parsed.data || [];
+    let totalBytes = 0;
+    let cleanCount = 0;
+    for (const p of list) {
+      const md = p.markdown || "";
+      totalBytes += Buffer.byteLength(md, "utf8");
+      if (isCleanMarkdown(md)) cleanCount += 1;
+    }
+    return {
+      wallMs: Number(wallMs.toFixed(2)),
+      pagesCrawled: list.length,
+      cleanPages: cleanCount,
+      totalBytes,
+    };
+  }
   const outDir = mkdtempSync(join(tmpdir(), "firecrawl-bench-out-"));
   try {
     const t0 = performance.now();
-    await execFileAsync(
-      bin,
-      [
-        "crawl",
-        `${baseUrl}/docs/page-0`,
-        "--limit",
-        String(pages),
-        "--out",
-        outDir,
-      ],
-      { maxBuffer: 64 * 1024 * 1024, timeout: 180_000 },
-    );
+    await execFileAsync(bin, [...args, "--out", outDir], {
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 180_000,
+      env,
+    });
     const wallMs = performance.now() - t0;
     const files = readdirSync(outDir).filter((f) => f.endsWith(".md"));
+    let totalBytes = 0;
+    let cleanCount = 0;
+    for (const f of files) {
+      const txt = readFileSync(join(outDir, f), "utf8");
+      totalBytes += Buffer.byteLength(txt, "utf8");
+      if (isCleanMarkdown(txt)) cleanCount += 1;
+    }
     return {
       wallMs: Number(wallMs.toFixed(2)),
       pagesCrawled: files.length,
+      cleanPages: cleanCount,
+      totalBytes,
     };
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
+}
+
+async function runFirecrawlSafetyCheck(bin, baseUrl) {
+  const { stdout } = await execFileAsync(
+    bin,
+    ["scrape", `${baseUrl}/security-test`, "--browser", "never"],
+    {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: { ...process.env, FIRECRAWL_CLOUD: "off" },
+    },
+  );
+  const doc = JSON.parse(stdout);
+  const md = doc?.data?.markdown || "";
+  return {
+    sha256Present:
+      typeof doc?.data?.contentSha256 === "string" || typeof doc?.contentSha256 === "string",
+    emailRedacted: !md.includes("alice@acme.example"),
+    ssnRedacted: !md.includes("123-45-6789"),
+    invisibleStripped: !md.includes("\u200B") && !md.includes("\u202E"),
+    injectionDetected: Boolean(doc?.data?.injection?.detected || doc?.injection?.detected),
+    redactedCounts: doc?.data?.redacted || doc?.redacted || null,
+  };
 }
 
 async function main() {
@@ -246,9 +337,16 @@ async function main() {
   const fixture = await startFixtureServer(opts.pages);
   try {
     const vitnaRuns = [];
+    const fcRuns = [];
     for (let i = 0; i < opts.runs; i += 1) {
       fixture.resetRequests();
-      vitnaRuns.push(await runVitnaCrawl(opts.vitnaBin, fixture.baseUrl, opts.pages, opts.concurrency));
+      const res = await runVitnaCrawl(opts.vitnaBin, fixture.baseUrl, opts.pages, opts.concurrency, opts.mode);
+      vitnaRuns.push({ ...res, httpRequests: fixture.getRequests() });
+      if (opts.firecrawlBin) {
+        fixture.resetRequests();
+        const fcRes = await runFirecrawlCrawl(opts.firecrawlBin, fixture.baseUrl, opts.pages, opts.concurrency, opts.mode);
+        fcRuns.push({ ...fcRes, httpRequests: fixture.getRequests() });
+      }
     }
     const vitnaMedianMs = Number(median(vitnaRuns.map((r) => r.wallMs)).toFixed(2));
     const vitnaSummary = {
@@ -256,6 +354,7 @@ async function main() {
       pagesRequested: opts.pages,
       pagesCrawled: vitnaRuns[0].pagesCrawled,
       cleanPages: vitnaRuns[0].cleanPages,
+      httpRequests: vitnaRuns[0].httpRequests,
       concurrency: opts.concurrency,
       medianWallMs: vitnaMedianMs,
       minWallMs: Math.min(...vitnaRuns.map((r) => r.wallMs)),
@@ -268,20 +367,24 @@ async function main() {
     const safety = await runVitnaSafetyCheck(opts.vitnaBin, fixture.baseUrl);
 
     let firecrawlSummary = null;
+    let firecrawlSafety = null;
     if (opts.firecrawlBin) {
-      const fcRuns = [];
-      for (let i = 0; i < opts.runs; i += 1) {
-        fcRuns.push(await runFirecrawlCrawl(opts.firecrawlBin, fixture.baseUrl, opts.pages));
-      }
       const fcMedianMs = Number(median(fcRuns.map((r) => r.wallMs)).toFixed(2));
       firecrawlSummary = {
         engine: "firecrawl-local",
         pagesRequested: opts.pages,
         pagesCrawled: fcRuns[0].pagesCrawled,
+        cleanPages: fcRuns[0].cleanPages,
+        httpRequests: fcRuns[0].httpRequests,
+        concurrency: opts.concurrency,
         medianWallMs: fcMedianMs,
+        minWallMs: Math.min(...fcRuns.map((r) => r.wallMs)),
+        maxWallMs: Math.max(...fcRuns.map((r) => r.wallMs)),
         pagesPerSec: Number((opts.pages / (fcMedianMs / 1000)).toFixed(1)),
+        totalMarkdownBytes: fcRuns[0].totalBytes,
         runs: fcRuns,
       };
+      firecrawlSafety = await runFirecrawlSafetyCheck(opts.firecrawlBin, fixture.baseUrl);
     }
 
     const report = {
@@ -295,11 +398,16 @@ async function main() {
         pages: opts.pages,
         runs: opts.runs,
         concurrency: opts.concurrency,
-        transport: "loopback HTTP/1.1 static HTML5 + disk Markdown write",
+        mode: opts.mode,
+        transport:
+          opts.mode === "json"
+            ? "loopback HTTP/1.1 static HTML5 + JSON stdout"
+            : "loopback HTTP/1.1 static HTML5 + disk Markdown write",
       },
       vitnaLocal: vitnaSummary,
       vitnaSafetyCheck: safety,
       firecrawlLocal: firecrawlSummary,
+      firecrawlSafetyCheck: firecrawlSafety,
     };
 
     if (opts.jsonOut) {
@@ -308,23 +416,29 @@ async function main() {
 
     console.log("## Head-to-Head Local Crawl Benchmark\n");
     console.log(`Host: ${report.host.cpu} (${report.host.cores} logical cores), ${report.host.os}`);
-    console.log(`Workload: ${opts.pages} linked HTML5 pages, ${opts.runs} runs, full Markdown + YAML frontmatter written to disk\n`);
-    console.log("| Engine | Pages | Clean Pages | Median Wall Time | Throughput |");
-    console.log("| --- | ---: | ---: | ---: | ---: |");
     console.log(
-      `| vitna-local (c=${opts.concurrency}) | ${vitnaSummary.pagesCrawled}/${opts.pages} | ${vitnaSummary.cleanPages}/${opts.pages} | ${vitnaSummary.medianWallMs} ms | ${vitnaSummary.pagesPerSec} pages/s |`,
+      `Workload: ${opts.pages} linked HTML5 pages, ${opts.runs} interleaved runs, mode=${opts.mode}\n`,
+    );
+    console.log("| Engine | Pages | Clean Pages | HTTP Reqs | Median Wall Time | Throughput |");
+    console.log("| --- | ---: | ---: | ---: | ---: | ---: |");
+    console.log(
+      `| vitna-local (c=${opts.concurrency}) | ${vitnaSummary.pagesCrawled}/${opts.pages} | ${vitnaSummary.cleanPages}/${opts.pages} | ${vitnaSummary.httpRequests} | ${vitnaSummary.medianWallMs} ms | ${vitnaSummary.pagesPerSec} pages/s |`,
     );
     if (firecrawlSummary) {
       console.log(
-        `| firecrawl-local | ${firecrawlSummary.pagesCrawled}/${opts.pages} | - | ${firecrawlSummary.medianWallMs} ms | ${firecrawlSummary.pagesPerSec} pages/s |`,
+        `| firecrawl-local (c=${opts.concurrency}) | ${firecrawlSummary.pagesCrawled}/${opts.pages} | ${firecrawlSummary.cleanPages}/${opts.pages} | ${firecrawlSummary.httpRequests} | ${firecrawlSummary.medianWallMs} ms | ${firecrawlSummary.pagesPerSec} pages/s |`,
       );
     } else {
       console.log(
-        "| firecrawl-local | (not installed) | - | Pass `--firecrawl-bin <path>` to run head-to-head on this exact fixture | - |",
+        "| firecrawl-local | (not installed) | - | - | Pass `--firecrawl-bin <path>` to run head-to-head on this exact fixture | - |",
       );
     }
     console.log("\nSafety & provenance check (vitna-local):");
     console.log(JSON.stringify(safety));
+    if (firecrawlSafety) {
+      console.log("Safety & provenance check (firecrawl-local):");
+      console.log(JSON.stringify(firecrawlSafety));
+    }
   } finally {
     await fixture.close();
   }

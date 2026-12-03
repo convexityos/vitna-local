@@ -133,12 +133,28 @@ Measured on AMD EPYC-Milan (8 vCPU), Ubuntu 24.04.4 LTS (stripped ELF `10.68 MiB
 | `vitna-local bench --pages 100 --concurrency 16` | 8.4 ms (range 7.9 - 9.7 ms) | 11,890 pages/s | 12.2 MiB | 28.4 MiB |
 | `vitna-local bench --pages 100 --concurrency 32` | 7.3 ms (range 7.2 - 10.2 ms) | 13,703 pages/s | 12.2 MiB | 26.3 MiB |
 
-Measured on AMD Ryzen 7 3700X (8 cores), Windows 11, release build (`11.27 MiB` binary, 5 runs each, same workload):
+Measured on AMD Ryzen 7 3700X (8 cores), Windows 11, release build (`11.82 MiB` binary, 5 runs each, same workload):
 
 | Command | Median wall time | Throughput | Idle RSS | Peak RSS |
 | --- | --- | --- | --- | --- |
 | `vitna-local bench --pages 100 --concurrency 8` | 51.9 ms (range 19.2 - 58.7 ms) | 1,925 pages/s | 6.3 MiB | 10.9 MiB |
 | `vitna-local bench --pages 100 --concurrency 16` | 65.2 ms (range 35.4 - 84.0 ms) | 1,533 pages/s | 6.3 MiB | 11.3 MiB |
+
+### Head-to-head vs `firecrawl-local 0.1.1` (same machine)
+
+Measured on AMD Ryzen 7 3700X (8 cores / 16 threads), Windows 11, 5 interleaved runs via `benchmarks/compare.mjs` (`c=16`, `--browser never`, `FIRECRAWL_CLOUD=off`, identical 102 / 1,002 HTTP requests, 100% clean Markdown verified on every page). Full methodology and `--mode out` disk-write breakdown are in [benchmarks/README.md](benchmarks/README.md).
+
+| Metric | `vitna-local 0.2.0` | `firecrawl-local 0.1.1` |
+| --- | ---: | ---: |
+| License | **Apache-2.0** | AGPL-3.0 |
+| Release binary size (Windows x86_64) | **11.82 MiB** | 23.70 MiB |
+| 100-page crawl (`--mode json`) | **51.75 ms** (1,932 pages/s) | 85.89 ms (1,164 pages/s) |
+| 1,000-page crawl (`--mode json`) | **165.59 ms** (6,039 pages/s) | 197.20 ms (5,071 pages/s) |
+| Idle `serve` Working Set | **8.54 MiB** | 11.56 MiB |
+| Peak memory on 1,000-page crawl | **17.27 MiB WS** (24.57 MiB commit) | 20.44 MiB WS (40.69 MiB commit) |
+| MCP `initialize` + `tools/list` | **19 ms**, **4.7 KiB**, 6 local tools (offline) | 2,344 ms, 114.9 KiB, 31 cloud tools (`firecrawl-fastmcp`) |
+| Safety & provenance (`/security-test`) | **5/5** (PII redacted, `\u200B`/`\u202E` stripped, injection detected, SHA-256) | 0/5 |
+| Prebuilt installers | **5-platform Releases, Homebrew tap, `install.sh`, `install.ps1`** | `cargo install` only (10m 09s compile) |
 
 Loopback numbers measure engine overhead (HTTP client, HTML5 DOM parsing, Markdown conversion, SHA-256 hashing, frontier scheduling), not public-internet RTT, TLS handshakes, or headless browser execution.
 
