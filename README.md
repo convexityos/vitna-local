@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/convexityos/vitna-local/main/instal
 irm https://raw.githubusercontent.com/convexityos/vitna-local/main/install.ps1 | iex
 ```
 
-Or build from source (Rust 1.85+):
+Or build from source (Rust 1.89+):
 
 ```bash
 git clone https://github.com/convexityos/vitna-local.git

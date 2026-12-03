@@ -168,13 +168,19 @@ fn extract_xml_text(xml: &str, text_tag: &str, para_tag: &str) -> String {
     out
 }
 
+const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+
 fn read_zip_string(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<String, String> {
-    let mut file = archive
+    let file = archive
         .by_name(name)
         .map_err(|e| format!("missing {name}: {e}"))?;
     let mut s = String::new();
-    std::io::Read::read_to_string(&mut file, &mut s)
+    let mut limited = std::io::Read::take(file, MAX_ZIP_ENTRY_BYTES + 1);
+    std::io::Read::read_to_string(&mut limited, &mut s)
         .map_err(|e| format!("failed reading {name}: {e}"))?;
+    if s.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+        return Err(format!("{name} exceeds {MAX_ZIP_ENTRY_BYTES} byte uncompressed limit"));
+    }
     Ok(s)
 }
 
@@ -195,7 +201,12 @@ fn parse_pptx(body: &[u8]) -> Result<ParsedDocument, String> {
     let mut archive =
         ZipArchive::new(Cursor::new(body)).map_err(|e| format!("invalid PPTX archive: {e}"))?;
     let mut slide_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.into_owned()))
+        })
         .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
         .collect();
     slide_names.sort();
@@ -263,7 +274,12 @@ fn parse_xlsx(body: &[u8]) -> Result<ParsedDocument, String> {
     }
 
     let mut sheet_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.into_owned()))
+        })
         .filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"))
         .collect();
     sheet_names.sort();
@@ -322,10 +338,8 @@ fn parse_xlsx(body: &[u8]) -> Result<ParsedDocument, String> {
                                 };
                                 cur_row.push(cell.replace('|', "\\|"));
                             }
-                            "row" => {
-                                if cur_row.iter().any(|c| !c.is_empty()) {
-                                    rows.push(cur_row.clone());
-                                }
+                            "row" if cur_row.iter().any(|c| !c.is_empty()) => {
+                                rows.push(cur_row.clone());
                             }
                             _ => {}
                         }
@@ -378,11 +392,46 @@ fn parse_xlsx(body: &[u8]) -> Result<ParsedDocument, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
 
     #[test]
     fn sniffs_pdf_by_magic_bytes_over_wrong_mime() {
         let u = Url::parse("https://example.com/dl/123").unwrap();
         assert_eq!(sniff(b"%PDF-1.7\n1 0 obj", Some("text/html"), &u), Some(DocKind::Pdf));
         assert_eq!(sniff(b"<html><body>hi</body></html>", Some("text/html"), &u), None);
+    }
+
+    #[test]
+    fn parses_deflated_docx_archive() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Hello Vitna Local</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Second paragraph</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let u = Url::parse("https://example.com/report.docx").unwrap();
+        assert_eq!(sniff(&bytes, None, &u), Some(DocKind::Docx));
+        let parsed = parse(&DocKind::Docx, &bytes).unwrap();
+        assert_eq!(parsed.markdown, "Hello Vitna Local\n\nSecond paragraph");
+    }
+
+    #[test]
+    fn rejects_corrupt_pdf_cleanly() {
+        let err = parse(&DocKind::Pdf, b"%PDF-1.7\nnot a valid pdf").unwrap_err();
+        assert!(err.contains("could not read PDF"));
     }
 }

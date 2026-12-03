@@ -132,4 +132,4 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" artifacts/* \
             --title "Vitna Local ${TAG}" \
-            --notes "Single-binary Apache-2.0 release of vitna-local ${TAG}: upgraded shared multi-tab Chrome CDP pool (isolated BrowserContexts, Page.loadEventFired, --wait-for), local structural Markdown diff and /v1/diff, local CSS/JSON-LD/table/optional-LLM extract and /v1/extract, streaming --jsonl and crash-recoverable --state crawl checkpoints, 6 native Rust MCP tools, and reproducible benchmarks/compare.mjs. Verify archives against SHA256SUMS.txt."
+            --notes "Single-binary Apache-2.0 release of vitna-local ${TAG}: upgrades zip (9.9.0) and lopdf (0.47.0) to close all 4 transitive Dependabot advisories, adds a 32 MiB uncompressed Office ZIP entry limit, clears Rust 1.98 clippy warnings, and publishes same-machine head-to-head benchmarks against firecrawl-local 0.1.1. Verify archives against SHA256SUMS.txt."

@@ -221,7 +221,7 @@ async fn handle_batch(
     let concurrency = body.max_concurrency.unwrap_or(8).clamp(1, 64);
     let opts = Arc::new(body.opts);
     let results: Vec<(String, Result<Value, crate::scrape::ScrapeError>)> =
-        stream::iter(body.urls.into_iter())
+        stream::iter(body.urls)
             .map(|u| {
                 let engine = state.engine.clone();
                 let opts = opts.clone();

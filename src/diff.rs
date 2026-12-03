@@ -295,11 +295,13 @@ pub fn diff_markdown(
                     let s_ops = diff_lines(la, lb);
                     let added = s_ops
                         .iter()
-                        .filter_map(|(op, l)| (*op == Op::Add).then(|| l.clone()))
+                        .filter(|(op, _)| *op == Op::Add)
+                        .map(|(_, l)| l.clone())
                         .collect();
                     let removed = s_ops
                         .iter()
-                        .filter_map(|(op, l)| (*op == Op::Remove).then(|| l.clone()))
+                        .filter(|(op, _)| *op == Op::Remove)
+                        .map(|(_, l)| l.clone())
                         .collect();
                     sections.push(SectionDiff {
                         heading,

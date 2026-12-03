@@ -337,7 +337,7 @@ async fn call_tool(
                 .clamp(1, 64);
             let opts = Arc::new(serde_json::from_value::<ScrapeOptions>(args).unwrap_or_default());
             let results: Vec<(String, Result<Value, crate::scrape::ScrapeError>)> =
-                stream::iter(urls.into_iter())
+                stream::iter(urls)
                     .map(|u| {
                         let eng = engine.clone();
                         let o = opts.clone();

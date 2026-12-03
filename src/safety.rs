@@ -170,7 +170,7 @@ fn luhn_valid(digits: &str) -> bool {
         sum += v;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 pub fn apply_redaction(text: &str, option: &RedactOption) -> (String, BTreeMap<String, usize>) {

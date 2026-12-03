@@ -385,10 +385,10 @@ struct StateLog {
     file: File,
 }
 
+type LoadedState = (StateLog, HashSet<String>, Vec<(Url, u32)>, usize);
+
 impl StateLog {
-    fn load_and_open(
-        path: &Path,
-    ) -> Result<(Self, HashSet<String>, Vec<(Url, u32)>, usize), ScrapeError> {
+    fn load_and_open(path: &Path) -> Result<LoadedState, ScrapeError> {
         let mut completed: HashSet<String> = HashSet::new();
         let mut queued_raw: Vec<(String, u32)> = Vec::new();
         let mut completed_ok = 0usize;
