@@ -1,0 +1,53 @@
+[package]
+name = "vitna-local"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Vitna Local: single-binary Rust web scraper, crawler, mapper, local Web API server, and native stdio MCP server with deterministic PII redaction and prompt-injection defense."
+repository = "https://github.com/convexityos/vitna-local"
+homepage = "https://vitna.ai/docs/web/local"
+readme = "README.md"
+keywords = ["crawler", "scraper", "markdown", "mcp", "vitna"]
+categories = ["command-line-utilities", "web-programming"]
+
+[lib]
+name = "vitna_local"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vitna-local"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+ego-tree = "0.10"
+encoding_rs = "0.8"
+futures = "0.3"
+hex = "0.4"
+lopdf = { version = "0.34", default-features = false, features = ["nom_parser"] }
+mimalloc = { version = "0.1", default-features = false }
+once_cell = "1"
+psl = "2"
+quick-xml = "0.37"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "charset", "json", "stream"] }
+scraper = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+texting_robots = "0.2"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util", "io-std", "process", "signal"] }
+tokio-tungstenite = "0.26"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

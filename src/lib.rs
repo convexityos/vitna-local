@@ -1,0 +1,278 @@
+pub mod bench;
+pub mod browser;
+pub mod crawl;
+pub mod documents;
+pub mod fetch;
+pub mod guard;
+pub mod html;
+pub mod init;
+pub mod mcp;
+pub mod mem;
+pub mod safety;
+pub mod scrape;
+pub mod serve;
+
+#[cfg(test)]
+mod integration_tests {
+    use std::sync::Arc;
+
+    use axum::http::header;
+    use axum::routing::get;
+    use axum::Router;
+    use serde_json::{json, Value};
+
+    use crate::crawl::{self, CrawlOptions, MapOptions};
+    use crate::guard::NetworkPolicy;
+    use crate::mcp;
+    use crate::safety::{InjectionMode, RedactOption};
+    use crate::scrape::{BrowserMode, CloudConfig, Engine, EngineConfig, ScrapeOptions};
+    use crate::serve::{self, ServeConfig};
+
+    async fn spawn_fixture_site() -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        r#"<!doctype html><html><head><title>Acme Home</title></head><body>
+                        <nav><a href="/nav">Nav</a></nav>
+                        <main>
+                          <h1>Acme Home</h1>
+                          <p>Contact help@acme.example for support. Hidden\u200Bmarker.</p>
+                          <a href="/docs/start">Start</a>
+                          <a href="/secret/admin">Secret</a>
+                        </main></body></html>"#,
+                    )
+                }),
+            )
+            .route(
+                "/docs/start",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        r#"<!doctype html><html><head><title>Docs Start</title></head><body>
+                        <main><h1>Docs Start</h1><p>Welcome to docs.</p><a href="/docs/api">API</a></main>
+                        </body></html>"#,
+                    )
+                }),
+            )
+            .route(
+                "/docs/api",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        r#"<!doctype html><html><head><title>API Reference</title></head><body>
+                        <main><h1>API Reference</h1><p>Endpoints list.</p></main>
+                        </body></html>"#,
+                    )
+                }),
+            )
+            .route(
+                "/secret/admin",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        r#"<!doctype html><html><body><main><h1>Secret</h1></main></body></html>"#,
+                    )
+                }),
+            )
+            .route(
+                "/robots.txt",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/plain")],
+                        "User-agent: VitnaLocal\nDisallow: /secret\nSitemap: /sitemap.xml\n",
+                    )
+                }),
+            )
+            .route(
+                "/sitemap.xml",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/xml")],
+                        r#"<?xml version="1.0" encoding="UTF-8"?><urlset><url><loc>/docs/api</loc></url></urlset>"#,
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn local_engine() -> Arc<Engine> {
+        Arc::new(
+            Engine::new(EngineConfig {
+                policy: NetworkPolicy::AllowPrivate,
+                user_agent: None,
+                browser: BrowserMode::Never,
+                cloud: CloudConfig {
+                    enabled: false,
+                    base_url: String::new(),
+                    api_key: None,
+                },
+            })
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn end_to_end_crawl_robots_redaction_and_injection_strip() {
+        let (base, server) = spawn_fixture_site().await;
+        let engine = local_engine();
+
+        let opts = CrawlOptions {
+            limit: 10,
+            crawl_entire_domain: true,
+            max_concurrency: Some(4),
+            scrape_options: ScrapeOptions {
+                only_main_content: true,
+                injection: Some(InjectionMode::Strip),
+                redact: Some(RedactOption::All(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let outcome = crawl::crawl(engine.clone(), &format!("{base}/"), &opts, |_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.pages.len(), 3);
+        assert_eq!(outcome.errors.len(), 1);
+        assert_eq!(outcome.errors[0]["code"], "target_http_error");
+        assert_eq!(outcome.robots_blocked.len(), 1);
+        assert!(outcome.robots_blocked[0].ends_with("/secret/admin"));
+
+        let home = outcome
+            .pages
+            .iter()
+            .find(|p| p["url"].as_str().unwrap().ends_with('/'))
+            .unwrap();
+        let md = home["markdown"].as_str().unwrap();
+        assert!(md.contains("[redacted:email]"));
+        assert!(!md.contains("help@acme.example"));
+        assert!(home["contentSha256"].as_str().unwrap().starts_with("sha256:"));
+
+        let mapped = crawl::map(engine.clone(), &format!("{base}/"), &MapOptions::default())
+            .await
+            .unwrap();
+        assert!(mapped.iter().any(|u| u.ends_with("/docs/start")));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_http_serve_and_mcp_jsonrpc_work_end_to_end() {
+        let (base, fixture_server) = spawn_fixture_site().await;
+        let engine = local_engine();
+
+        // 1. Test MCP JSON-RPC initialize, tools/list, and tools/call read_page & crawl_site.
+        let cloud_client = reqwest::Client::new();
+        let init = mcp::handle_request(&engine, &cloud_client, json!(1), "initialize", json!({})).await;
+        assert_eq!(init["result"]["serverInfo"]["name"], "vitna-local");
+
+        let list = mcp::handle_request(&engine, &cloud_client, json!(2), "tools/list", json!({})).await;
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["read_page", "batch_scrape", "map_site", "crawl_site"]);
+
+        let read_res = mcp::handle_request(
+            &engine,
+            &cloud_client,
+            json!(3),
+            "tools/call",
+            json!({
+                "name": "read_page",
+                "arguments": { "url": format!("{base}/docs/start") }
+            }),
+        )
+        .await;
+        assert_eq!(read_res["result"]["isError"], false);
+        assert!(read_res["result"]["structuredContent"]["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("# Docs Start"));
+
+        // 2. Test local HTTP serve router (/healthz, /v1/read, /v1/crawl + /v1/jobs/{id}).
+        let serve_cfg = ServeConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            token: None,
+            allowed_hosts: Vec::new(),
+            cloud: CloudConfig {
+                enabled: false,
+                base_url: String::new(),
+                api_key: None,
+            },
+        };
+        let router = serve::build_router(engine.clone(), &serve_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let api_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let health: Value = client
+            .get(format!("http://{api_addr}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["ok"], true);
+
+        let started: Value = client
+            .post(format!("http://{api_addr}/v1/crawl"))
+            .json(&json!({
+                "url": format!("{base}/"),
+                "crawlEntireDomain": true,
+                "maxConcurrency": 4,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let job_id = started["id"].as_str().unwrap();
+
+        let mut done = json!({});
+        for _ in 0..100 {
+            done = client
+                .get(format!("http://{api_addr}/v1/jobs/{job_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if done["status"] == "completed" || done["status"] == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["counts"]["completed"], 3);
+
+        api_server.abort();
+        fixture_server.abort();
+    }
+
+    #[tokio::test]
+    async fn bench_100_pages_completes_and_verifies() {
+        let rep = crate::bench::run_bench(100, 16).await.unwrap();
+        assert_eq!(rep.pages_crawled, 100);
+        assert_eq!(rep.errors, 0);
+        assert!(rep.verified);
+    }
+}

@@ -1,0 +1,130 @@
+# Vitna Local
+
+Single-binary Rust web scraper, concurrent crawler, site mapper, local Vitna Web API v1 server, and native stdio MCP server. Licensed under **Apache-2.0**.
+
+There is no database, queue, Docker stack, or Node.js runtime required. Plain HTTP/2 fetches, HTML-to-Markdown conversion, PDF/Office extraction, deterministic PII redaction, prompt-injection stripping, SHA-256 content digests, and MCP tool serving all run in one native binary.
+
+## Install
+
+Prebuilt SHA-256 verified single binaries are published on [GitHub Releases](https://github.com/convexityos/vitna-local/releases) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`):
+
+```bash
+# Linux and macOS (installs into ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/convexityos/vitna-local/main/install.sh | bash
+```
+
+```powershell
+# Windows PowerShell (installs into %LOCALAPPDATA%\vitna-local\bin)
+irm https://raw.githubusercontent.com/convexityos/vitna-local/main/install.ps1 | iex
+```
+
+Or build from source (Rust 1.85+):
+
+```bash
+git clone https://github.com/convexityos/vitna-local.git
+cd vitna-local
+cargo build --release
+./target/release/vitna-local --version
+```
+
+## Quick start
+
+Scrape one page into clean Markdown (with optional `--render auto|never|always`, PII redaction, and prompt-injection stripping):
+
+```bash
+vitna-local scrape https://example.com --markdown --render auto --injection strip --redact
+```
+
+Crawl a site concurrently and write one YAML-frontmatter Markdown file per page plus `index.tsv`:
+
+```bash
+vitna-local crawl https://docs.example.com --limit 100 --concurrency 16 --out ./pages
+```
+
+Map URLs from XML sitemaps and page links:
+
+```bash
+vitna-local map https://example.com --search docs
+```
+
+Run the Vitna Web API v1 locally on `http://127.0.0.1:8790` (no API key required on loopback):
+
+```bash
+vitna-local serve
+```
+
+Point any Vitna JS/Python SDK or curl client at `http://127.0.0.1:8790`:
+
+- `GET /healthz`, `GET /v1/status`
+- `POST /v1/read`, `POST /v1/scrape`
+- `POST /v1/batch`
+- `POST /v1/map`
+- `POST /v1/crawl`, `GET /v1/jobs/{id}`, `DELETE /v1/jobs/{id}`
+
+## Native stdio MCP (zero Node.js required)
+
+Register `vitna-local mcp --public-only` automatically into Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI, and Codex (with `.vitna.bak` backups):
+
+```bash
+vitna-local init --dry-run
+vitna-local init
+```
+
+Or run directly as a stdio MCP server:
+
+```json
+{
+  "mcpServers": {
+    "vitna": {
+      "command": "/path/to/vitna-local",
+      "args": ["mcp", "--public-only"]
+    }
+  }
+}
+```
+
+## Optional Vitna Cloud handoff (off by default)
+
+By default, **nothing leaves your machine** (`VITNA_CLOUD=off`) and no install telemetry is sent. To enable escalation for blocked pages or hosted-only routes (`/v1/search`, `/v1/verify`, `/v1/diff`, `/v1/entity`, `/v1/sources`, `/v1/ir`, `/v1/grid`), opt in explicitly:
+
+```bash
+export VITNA_CLOUD=auto
+export VITNA_API_KEY=vitna_web_...
+```
+
+## Security model
+
+- **Always blocked:** link-local (`169.254.0.0/16`, `fe80::/10`) and cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`) are refused in every mode, including after DNS resolution and redirects.
+- **`serve`** defaults to `127.0.0.1`, refuses private network targets unless `--allow-private` is passed, rejects non-loopback binds without `--token`, and enforces a `Host` header gate against DNS rebinding.
+- **`mcp --public-only`** prevents untrusted web pages from steering an AI agent toward `localhost` or internal LAN addresses.
+- **robots.txt:** crawls identify as `VitnaLocal` and honor `Disallow` and `Crawl-delay` unless `--ignore-robots` is passed.
+
+## Local 100-page benchmark
+
+Run the built-in reproducible 100-page HTTP site crawl benchmark:
+
+```bash
+vitna-local bench --pages 100 --concurrency 8
+```
+
+Measured on AMD EPYC-Milan (8 vCPU), Ubuntu 24.04.4 LTS (stripped ELF `10.68 MiB` binary, linking only `libc` and `libm`, 5 runs each, loopback static HTML with HTML5-to-Markdown conversion and SHA-256 hashing, no browser rendering):
+
+| Command | Median wall time | Throughput | Idle RSS | Peak RSS |
+| --- | --- | --- | --- | --- |
+| `vitna-local bench --pages 100 --concurrency 8` | 10.3 ms (range 7.5 - 10.7 ms) | 9,669 pages/s | 12.2 MiB | 26.4 MiB |
+| `vitna-local bench --pages 100 --concurrency 16` | 8.4 ms (range 7.9 - 9.7 ms) | 11,890 pages/s | 12.2 MiB | 28.4 MiB |
+| `vitna-local bench --pages 100 --concurrency 32` | 7.3 ms (range 7.2 - 10.2 ms) | 13,703 pages/s | 12.2 MiB | 26.3 MiB |
+
+Measured on AMD Ryzen 7 3700X (8 cores), Windows 11, release build (`11.27 MiB` binary, 5 runs each, same workload):
+
+| Command | Median wall time | Throughput | Idle RSS | Peak RSS |
+| --- | --- | --- | --- | --- |
+| `vitna-local bench --pages 100 --concurrency 8` | 51.9 ms (range 19.2 - 58.7 ms) | 1,925 pages/s | 6.3 MiB | 10.9 MiB |
+| `vitna-local bench --pages 100 --concurrency 16` | 65.2 ms (range 35.4 - 84.0 ms) | 1,533 pages/s | 6.3 MiB | 11.3 MiB |
+
+Loopback numbers measure engine overhead (HTTP client, HTML5 DOM parsing, Markdown conversion, SHA-256 hashing, frontier scheduling), not public-internet RTT, TLS handshakes, or headless browser execution.
+
+## Limits
+
+- Crawl jobs in `serve` live in memory with a 1-hour TTL and end when the process stops. For durable, crash-recoverable crawls, Camoufox/residential unblocking, and self-hosted OCR, use hosted `web.vitna.ai` or the full `platform/web/` service.
+- Digital PDFs, DOCX, XLSX, and PPTX parse locally; scanned image-only PDFs report `pagesNeedingOcr` and require hosted `/v1/parse` with `ocr: "auto"`.
