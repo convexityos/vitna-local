@@ -21,6 +21,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::crawl::{self, CrawlOptions, MapOptions};
+use crate::diff;
+use crate::extract::{self, ExtractOptions};
 use crate::mem;
 use crate::scrape::{CloudConfig, Engine, ScrapeOptions};
 
@@ -151,6 +153,7 @@ async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "mode": "local",
         "browserAvailable": state.engine.has_browser(),
+        "browserSlots": state.engine.browser_slots(),
         "cloudEnabled": state.cloud.enabled,
         "capabilities": {
             "read": true,
@@ -158,6 +161,8 @@ async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "batch": true,
             "map": true,
             "crawl": true,
+            "extract": true,
+            "diff": true,
             "piiRedaction": true,
             "injectionGuard": true,
             "pdfAndOffice": true,
@@ -534,6 +539,148 @@ async fn proxy_cloud(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtractBody {
+    url: String,
+    #[serde(default)]
+    extract: ExtractOptions,
+    #[serde(default)]
+    selectors: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    schema: Option<Value>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    include_tables: Option<bool>,
+    #[serde(default)]
+    llm: Option<extract::LlmConfig>,
+    #[serde(flatten)]
+    scrape_opts: ScrapeOptions,
+}
+
+async fn handle_extract(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ExtractBody>,
+) -> Response {
+    let mut eopts = body.extract;
+    if let Some(sels) = body.selectors {
+        eopts.selectors.extend(sels);
+    }
+    if body.schema.is_some() {
+        eopts.schema = body.schema;
+    }
+    if body.prompt.is_some() {
+        eopts.prompt = body.prompt;
+    }
+    if let Some(t) = body.include_tables {
+        eopts.include_tables = t;
+    }
+    if body.llm.is_some() {
+        eopts.llm = body.llm;
+    }
+    match state
+        .engine
+        .fetch_html_and_markdown(&body.url, &body.scrape_opts)
+        .await
+    {
+        Ok((final_url, raw_html, md)) => {
+            match extract::extract_with_optional_llm(&final_url, &raw_html, &md, &eopts).await {
+                Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+                Err(msg) => error_response(StatusCode::BAD_REQUEST, "extract_failed", msg),
+            }
+        }
+        Err(e) => error_response(
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            e.code,
+            e.message,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiffBody {
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    before_url: Option<String>,
+    #[serde(default)]
+    after_url: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    previous_markdown: Option<String>,
+    #[serde(flatten)]
+    scrape_opts: ScrapeOptions,
+}
+
+async fn handle_diff(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DiffBody>,
+) -> Response {
+    let (before_text, before_label) = if let Some(b) = body.before.or(body.previous_markdown) {
+        (b, "before".to_string())
+    } else if let Some(u) = body.before_url {
+        match state.engine.scrape(&u, &body.scrape_opts).await {
+            Ok(doc) => (
+                doc.get("markdown")
+                    .or_else(|| doc.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                u,
+            ),
+            Err(e) => {
+                return error_response(
+                    StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    e.code,
+                    e.message,
+                );
+            }
+        }
+    } else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Provide before/previousMarkdown or beforeUrl.",
+        );
+    };
+
+    let (after_text, after_label) = if let Some(a) = body.after {
+        (a, "after".to_string())
+    } else if let Some(u) = body.after_url.or(body.url) {
+        match state.engine.scrape(&u, &body.scrape_opts).await {
+            Ok(doc) => (
+                doc.get("markdown")
+                    .or_else(|| doc.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                u,
+            ),
+            Err(e) => {
+                return error_response(
+                    StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    e.code,
+                    e.message,
+                );
+            }
+        }
+    } else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Provide after, afterUrl, or url.",
+        );
+    };
+
+    let report = diff::diff_markdown(&before_text, &after_text, &before_label, &after_label);
+    (StatusCode::OK, Json(report)).into_response()
+}
+
 pub fn build_router(engine: Arc<Engine>, cfg: &ServeConfig) -> Router {
     let cloud_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(45))
@@ -557,6 +704,8 @@ pub fn build_router(engine: Arc<Engine>, cfg: &ServeConfig) -> Router {
         .route("/v1/batch", post(handle_batch))
         .route("/v1/map", post(handle_map))
         .route("/v1/crawl", post(handle_crawl_start))
+        .route("/v1/extract", post(handle_extract))
+        .route("/v1/diff", post(handle_diff))
         .route("/v1/jobs/{id}", get(handle_job_get))
         .route("/v1/jobs/{id}", delete(handle_job_cancel))
         .fallback(proxy_cloud)

@@ -1,7 +1,9 @@
 pub mod bench;
 pub mod browser;
 pub mod crawl;
+pub mod diff;
 pub mod documents;
+pub mod extract;
 pub mod fetch;
 pub mod guard;
 pub mod html;
@@ -183,7 +185,17 @@ mod integration_tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names, vec!["read_page", "batch_scrape", "map_site", "crawl_site"]);
+        assert_eq!(
+            names,
+            vec![
+                "read_page",
+                "batch_scrape",
+                "map_site",
+                "crawl_site",
+                "extract_page",
+                "diff_pages"
+            ]
+        );
 
         let read_res = mcp::handle_request(
             &engine,
@@ -264,7 +276,86 @@ mod integration_tests {
         assert_eq!(done["status"], "completed");
         assert_eq!(done["counts"]["completed"], 3);
 
+        // 3. Test local POST /v1/extract and POST /v1/diff on the live serve router.
+        let extracted: Value = client
+            .post(format!("http://{api_addr}/v1/extract"))
+            .json(&json!({
+                "url": format!("{base}/docs/start"),
+                "selectors": { "heading": "h1", "next": "main a::attr(href)" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(extracted["mode"], "deterministic");
+        assert_eq!(extracted["data"]["heading"], "Docs Start");
+        assert_eq!(extracted["data"]["next"], "/docs/api");
+
+        let diffed: Value = client
+            .post(format!("http://{api_addr}/v1/diff"))
+            .json(&json!({
+                "beforeUrl": format!("{base}/docs/start"),
+                "afterUrl": format!("{base}/docs/api")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(diffed["changed"], true);
+        assert!(diffed["stats"]["changedSections"].as_u64().unwrap() >= 1);
+
         api_server.abort();
+        fixture_server.abort();
+    }
+
+    #[tokio::test]
+    async fn crawl_state_checkpoint_resumes_without_duplicate_fetches() {
+        let (base, fixture_server) = spawn_fixture_site().await;
+        let engine = local_engine();
+        let state_path = std::env::temp_dir()
+            .join(format!("vitna-resume-test-{}.jsonl", uuid::Uuid::new_v4()));
+
+        // Phase 1: crawl only 1 page (the seed) with state checkpoint enabled.
+        let opts1 = CrawlOptions {
+            limit: 1,
+            max_pages: Some(1),
+            crawl_entire_domain: true,
+            max_concurrency: Some(1),
+            state_file: Some(state_path.clone()),
+            ..Default::default()
+        };
+        let out1 = crawl::crawl(engine.clone(), &format!("{base}/"), &opts1, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(out1.pages.len(), 1);
+        assert_eq!(out1.resumed_skipped, 0);
+
+        // Phase 2: raise limit to 3 using the same state checkpoint; only the 2 remaining pages run.
+        let opts2 = CrawlOptions {
+            limit: 3,
+            max_pages: Some(3),
+            crawl_entire_domain: true,
+            max_concurrency: Some(2),
+            state_file: Some(state_path.clone()),
+            ..Default::default()
+        };
+        let out2 = crawl::crawl(engine.clone(), &format!("{base}/"), &opts2, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(out2.resumed_skipped, 1);
+        assert_eq!(out2.pages.len(), 2);
+        let urls2: Vec<&str> = out2
+            .pages
+            .iter()
+            .filter_map(|p| p["url"].as_str())
+            .collect();
+        assert!(!urls2.contains(&format!("{base}/").as_str()));
+
+        let _ = std::fs::remove_file(&state_path);
         fixture_server.abort();
     }
 

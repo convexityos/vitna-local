@@ -52,6 +52,8 @@ pub struct ScrapeOptions {
     pub max_characters: Option<usize>,
     pub timeout_ms: Option<u64>,
     pub wait_for_ms: Option<u64>,
+    #[serde(alias = "waitFor")]
+    pub wait_for_selector: Option<String>,
     pub headers: HashMap<String, String>,
     pub render: Option<Value>,
     pub injection: Option<InjectionMode>,
@@ -69,6 +71,7 @@ impl Default for ScrapeOptions {
             max_characters: Some(100_000),
             timeout_ms: Some(30_000),
             wait_for_ms: None,
+            wait_for_selector: None,
             headers: HashMap::new(),
             render: None,
             injection: None,
@@ -229,6 +232,38 @@ impl Engine {
         self.browser.is_some()
     }
 
+    pub fn browser_slots(&self) -> usize {
+        self.browser.as_ref().map(|b| b.max_slots()).unwrap_or(0)
+    }
+
+    /// Fetch raw HTML and cleaned Markdown for local structured extraction.
+    pub async fn fetch_html_and_markdown(
+        &self,
+        raw_url: &str,
+        opts: &ScrapeOptions,
+    ) -> Result<(String, String, String), ScrapeError> {
+        let mut raw_opts = opts.clone();
+        raw_opts.formats = vec!["markdown".into(), "rawHtml".into()];
+        let doc = self.scrape(raw_url, &raw_opts).await?;
+        let final_url = doc
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(raw_url)
+            .to_string();
+        let raw_html = doc
+            .get("rawHtml")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let md = doc
+            .get("markdown")
+            .and_then(Value::as_str)
+            .or_else(|| doc.get("content").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        Ok((final_url, raw_html, md))
+    }
+
     pub async fn scrape(&self, raw_url: &str, opts: &ScrapeOptions) -> Result<Value, ScrapeError> {
         let (doc, _) = self.scrape_with_links(raw_url, opts).await?;
         Ok(doc)
@@ -255,7 +290,13 @@ impl Engine {
         if browser_mode == BrowserMode::Always || opts.wants_screenshot() {
             if let Some(ref pool) = self.browser {
                 match pool
-                    .render(&url, opts.wait_for_ms, opts.wants_screenshot(), timeout)
+                    .render(
+                        &url,
+                        opts.wait_for_ms,
+                        opts.wait_for_selector.as_deref(),
+                        opts.wants_screenshot(),
+                        timeout,
+                    )
                     .await
                 {
                     Ok(page) => {
@@ -410,7 +451,16 @@ impl Engine {
             );
             if needs_browser(&body_text, &quick.text) {
                 if let Some(ref pool) = self.browser {
-                    match pool.render(&fetched.final_url, opts.wait_for_ms, false, timeout).await {
+                    match pool
+                        .render(
+                            &fetched.final_url,
+                            opts.wait_for_ms,
+                            opts.wait_for_selector.as_deref(),
+                            false,
+                            timeout,
+                        )
+                        .await
+                    {
                         Ok(page) => {
                             return Ok(build_html_document(
                                 &url,

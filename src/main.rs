@@ -1,6 +1,9 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,6 +13,8 @@ use serde_json::json;
 
 use vitna_local::bench;
 use vitna_local::crawl::{self, CrawlOptions, MapOptions};
+use vitna_local::diff;
+use vitna_local::extract::{self, ExtractOptions, LlmConfig};
 use vitna_local::guard::NetworkPolicy;
 use vitna_local::init;
 use vitna_local::mcp;
@@ -90,6 +95,9 @@ enum Commands {
         /// Per-page timeout in milliseconds.
         #[arg(long, default_value_t = 30_000)]
         timeout: u64,
+        /// Optional CSS selector to wait for when rendering in Chrome CDP.
+        #[arg(long)]
+        wait_for: Option<String>,
         /// Prompt-injection guard mode (scan or strip).
         #[arg(long)]
         injection: Option<CliInjection>,
@@ -98,7 +106,7 @@ enum Commands {
         redact: bool,
     },
 
-    /// Crawl a site concurrently in Rust and output JSON or Markdown files.
+    /// Crawl a site concurrently in Rust and output JSON, streaming JSONL, or Markdown files.
     Crawl {
         url: String,
         /// Maximum pages to crawl.
@@ -134,12 +142,55 @@ enum Commands {
         /// Write one YAML-frontmatter Markdown file per page + index.tsv to this directory.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Stream one JSON object per crawled page to this JSONL file (or '-' for stdout). Appends when resuming.
+        #[arg(long)]
+        jsonl: Option<PathBuf>,
+        /// Persist and resume frontier state from this append-only checkpoint file.
+        #[arg(long)]
+        state: Option<PathBuf>,
         /// Prompt-injection guard mode (scan or strip).
         #[arg(long)]
         injection: Option<CliInjection>,
         /// Redact PII on every crawled page.
         #[arg(long)]
         redact: bool,
+    },
+
+    /// Extract structured JSON from a URL via CSS selectors, JSON-LD, tables, or optional BYOK/local LLM.
+    Extract {
+        url: String,
+        /// Field selector in `name=css` form (supports `css::attr(href)` and `css[]`; repeatable).
+        #[arg(long = "selector", short = 's')]
+        selectors: Vec<String>,
+        /// Path to a JSON Schema file.
+        #[arg(long)]
+        schema: Option<PathBuf>,
+        /// Optional extraction prompt (used when an LLM endpoint is configured).
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Include extracted HTML tables.
+        #[arg(long)]
+        tables: bool,
+        /// Optional OpenAI-compatible LLM base URL (e.g. http://127.0.0.1:11434/v1).
+        #[arg(long, env = "VITNA_LOCAL_LLM_URL")]
+        llm_url: Option<String>,
+        /// Optional model name for --llm-url.
+        #[arg(long, env = "VITNA_LOCAL_LLM_MODEL")]
+        llm_model: Option<String>,
+        /// Optional bearer key for --llm-url.
+        #[arg(long, env = "VITNA_LOCAL_LLM_KEY")]
+        llm_key: Option<String>,
+    },
+
+    /// Compute a structural Markdown diff between two URLs or local snapshot files.
+    Diff {
+        /// Before URL or local file path.
+        before: String,
+        /// After URL or local file path.
+        after: String,
+        /// Print only the unified diff text instead of JSON.
+        #[arg(long)]
+        unified: bool,
     },
 
     /// List URLs on a website from its XML sitemaps and start page links.
@@ -295,6 +346,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             format,
             full_page,
             timeout,
+            wait_for,
             injection,
             redact,
         } => {
@@ -316,6 +368,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 format: Some(format),
                 only_main_content: !full_page,
                 timeout_ms: Some(timeout),
+                wait_for_selector: wait_for,
                 injection: injection.map(Into::into),
                 redact: if redact {
                     Some(RedactOption::All(true))
@@ -359,6 +412,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             ignore_robots,
             delay_ms,
             out,
+            jsonl,
+            state,
             injection,
             redact,
         } => {
@@ -385,6 +440,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 sitemap,
                 ignore_robots_txt: ignore_robots,
                 delay_ms,
+                state_file: state,
                 scrape_options: ScrapeOptions {
                     only_main_content: true,
                     injection: injection.map(Into::into),
@@ -397,18 +453,67 @@ async fn run(cli: Cli) -> Result<(), String> {
                 },
                 ..Default::default()
             };
-            let outcome = crawl::crawl(engine, &url, &opts, |_| {})
-                .await
-                .map_err(|e| e.message)?;
+
+            let jsonl_is_stdout = jsonl
+                .as_ref()
+                .map(|p| p.as_os_str() == "-")
+                .unwrap_or(false);
+            let mut jsonl_writer = if let Some(ref path) = jsonl {
+                if jsonl_is_stdout {
+                    None
+                } else {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                    }
+                    let f = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    Some(f)
+                }
+            } else {
+                None
+            };
+
+            let outcome = crawl::crawl(engine, &url, &opts, |doc| {
+                if jsonl_is_stdout {
+                    if let Ok(line) = serde_json::to_string(doc) {
+                        println!("{line}");
+                    }
+                } else if let Some(ref mut f) = jsonl_writer {
+                    if let Ok(line) = serde_json::to_string(doc) {
+                        let _ = writeln!(f, "{line}");
+                        let _ = f.flush();
+                    }
+                }
+            })
+            .await
+            .map_err(|e| e.message)?;
+
             if let Some(dir) = out {
                 let index = crawl::write_pages(&dir, &outcome.pages).await?;
                 println!(
-                    "Wrote {} pages to {} ({} errors, {} robots-blocked)",
+                    "Wrote {} pages to {} ({} errors, {} robots-blocked, {} resumed-skipped)",
                     index.len(),
                     dir.display(),
                     outcome.errors.len(),
-                    outcome.robots_blocked.len()
+                    outcome.robots_blocked.len(),
+                    outcome.resumed_skipped
                 );
+            } else if let Some(path) = jsonl {
+                if !jsonl_is_stdout {
+                    println!(
+                        "Streamed {} pages to {} ({} errors, {} robots-blocked, {} resumed-skipped)",
+                        outcome.pages.len(),
+                        path.display(),
+                        outcome.errors.len(),
+                        outcome.robots_blocked.len(),
+                        outcome.resumed_skipped
+                    );
+                }
             } else {
                 let payload = json!({
                     "url": url,
@@ -418,11 +523,103 @@ async fn run(cli: Cli) -> Result<(), String> {
                     "counts": {
                         "completed": outcome.pages.len(),
                         "failed": outcome.errors.len(),
+                        "resumedSkipped": outcome.resumed_skipped,
                     }
                 });
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
+        }
+        Commands::Extract {
+            url,
+            selectors,
+            schema,
+            prompt,
+            tables,
+            llm_url,
+            llm_model,
+            llm_key,
+        } => {
+            let policy = if cli.public_only {
+                NetworkPolicy::PublicOnly
+            } else {
+                NetworkPolicy::AllowPrivate
+            };
+            let engine = Engine::new(EngineConfig {
+                policy,
+                user_agent: cli.user_agent,
+                browser: cli.browser.into(),
+                cloud,
+            })?;
+            let mut sel_map = BTreeMap::new();
+            for item in selectors {
+                let Some((k, v)) = item.split_once('=') else {
+                    return Err(format!("Invalid --selector '{item}': expected name=css."));
+                };
+                sel_map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+            let schema_val = if let Some(path) = schema {
+                let raw = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                Some(serde_json::from_str(&raw).map_err(|e| format!("invalid schema JSON: {e}"))?)
+            } else {
+                None
+            };
+            let llm = if llm_url.is_some() || llm_model.is_some() {
+                Some(LlmConfig {
+                    base_url: llm_url,
+                    model: llm_model,
+                    api_key: llm_key,
+                })
+            } else {
+                None
+            };
+            let opts = ExtractOptions {
+                selectors: sel_map,
+                schema: schema_val,
+                prompt,
+                include_tables: tables,
+                llm,
+            };
+            let (final_url, raw_html, md) = engine
+                .fetch_html_and_markdown(&url, &ScrapeOptions::default())
+                .await
+                .map_err(|e| e.message)?;
+            let res = extract::extract_with_optional_llm(&final_url, &raw_html, &md, &opts).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Diff {
+            before,
+            after,
+            unified,
+        } => {
+            let policy = if cli.public_only {
+                NetworkPolicy::PublicOnly
+            } else {
+                NetworkPolicy::AllowPrivate
+            };
+            let engine = Engine::new(EngineConfig {
+                policy,
+                user_agent: cli.user_agent,
+                browser: cli.browser.into(),
+                cloud,
+            })?;
+            let before_md = load_diff_input(&engine, &before).await?;
+            let after_md = load_diff_input(&engine, &after).await?;
+            let rep = diff::diff_markdown(&before_md, &after_md, &before, &after);
+            if unified {
+                print!("{}", rep.unified);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
                 );
             }
             Ok(())
@@ -462,5 +659,22 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+    }
+}
+
+async fn load_diff_input(engine: &Engine, spec: &str) -> Result<String, String> {
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        let doc = engine
+            .scrape(spec, &ScrapeOptions::default())
+            .await
+            .map_err(|e| e.message)?;
+        Ok(doc
+            .get("markdown")
+            .or_else(|| doc.get("content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string())
+    } else {
+        std::fs::read_to_string(spec).map_err(|e| format!("{spec}: {e}"))
     }
 }

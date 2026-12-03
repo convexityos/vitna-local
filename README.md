@@ -9,7 +9,10 @@ There is no database, queue, Docker stack, or Node.js runtime required. Plain HT
 Prebuilt SHA-256 verified single binaries are published on [GitHub Releases](https://github.com/convexityos/vitna-local/releases) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`):
 
 ```bash
-# Linux and macOS (installs into ~/.local/bin)
+# Homebrew (macOS and Linux)
+brew install convexityos/tap/vitna-local
+
+# Shell installer (Linux and macOS, installs into ~/.local/bin)
 curl -fsSL https://raw.githubusercontent.com/convexityos/vitna-local/main/install.sh | bash
 ```
 
@@ -29,16 +32,29 @@ cargo build --release
 
 ## Quick start
 
-Scrape one page into clean Markdown (with optional `--render auto|never|always`, PII redaction, and prompt-injection stripping):
+Scrape one page into clean Markdown (with optional `--render auto|never|always`, `--wait-for`, PII redaction, and prompt-injection stripping):
 
 ```bash
 vitna-local scrape https://example.com --markdown --render auto --injection strip --redact
 ```
 
-Crawl a site concurrently and write one YAML-frontmatter Markdown file per page plus `index.tsv`:
+Crawl a site concurrently into YAML-frontmatter Markdown files (`--out`), streaming JSONL (`--jsonl`), or with crash-recoverable resume checkpoints (`--state`):
 
 ```bash
 vitna-local crawl https://docs.example.com --limit 100 --concurrency 16 --out ./pages
+vitna-local crawl https://docs.example.com --limit 1000 --concurrency 16 --jsonl docs.jsonl --state crawl.state.jsonl
+```
+
+Extract structured JSON locally (CSS selectors, JSON-LD, OpenGraph, HTML tables, plus optional BYOK or local Ollama `--llm-url` / `--llm-model`):
+
+```bash
+vitna-local extract https://example.com --selector title=h1 --selector links="a::attr(href)[]" --tables
+```
+
+Diff two URLs or local Markdown snapshots structurally:
+
+```bash
+vitna-local diff old.md https://docs.example.com --unified
 ```
 
 Map URLs from XML sitemaps and page links:
@@ -53,13 +69,15 @@ Run the Vitna Web API v1 locally on `http://127.0.0.1:8790` (no API key required
 vitna-local serve
 ```
 
-Point any Vitna JS/Python SDK or curl client at `http://127.0.0.1:8790`:
+Point any Vitna JS/Python SDK (`new Vitna({ baseUrl: "http://127.0.0.1:8790" })` or `Vitna(base_url="http://127.0.0.1:8790")`) or curl client at `http://127.0.0.1:8790`:
 
 - `GET /healthz`, `GET /v1/status`
 - `POST /v1/read`, `POST /v1/scrape`
 - `POST /v1/batch`
 - `POST /v1/map`
 - `POST /v1/crawl`, `GET /v1/jobs/{id}`, `DELETE /v1/jobs/{id}`
+- `POST /v1/extract`
+- `POST /v1/diff`
 
 ## Native stdio MCP (zero Node.js required)
 

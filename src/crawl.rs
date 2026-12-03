@@ -6,7 +6,9 @@
 //! YAML-frontmatter Markdown output.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader as StdBufReader, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +52,8 @@ pub struct CrawlOptions {
     pub ignore_robots_txt: bool,
     pub max_concurrency: Option<usize>,
     pub delay_ms: Option<u64>,
+    #[serde(skip)]
+    pub state_file: Option<PathBuf>,
     pub scrape_options: ScrapeOptions,
 }
 
@@ -70,6 +74,7 @@ impl Default for CrawlOptions {
             ignore_robots_txt: false,
             max_concurrency: None,
             delay_ms: None,
+            state_file: None,
             scrape_options: ScrapeOptions::default(),
         }
     }
@@ -90,6 +95,7 @@ pub struct CrawlOutcome {
     pub pages: Vec<Value>,
     pub errors: Vec<Value>,
     pub robots_blocked: Vec<String>,
+    pub resumed_skipped: usize,
 }
 
 fn host_key(host: &str) -> &str {
@@ -375,6 +381,89 @@ pub async fn sitemap_urls(
     out
 }
 
+struct StateLog {
+    file: File,
+}
+
+impl StateLog {
+    fn load_and_open(
+        path: &Path,
+    ) -> Result<(Self, HashSet<String>, Vec<(Url, u32)>, usize), ScrapeError> {
+        let mut completed: HashSet<String> = HashSet::new();
+        let mut queued_raw: Vec<(String, u32)> = Vec::new();
+        let mut completed_ok = 0usize;
+
+        if path.exists() {
+            let f = File::open(path).map_err(|e| {
+                ScrapeError::new(500, "state_read_failed", format!("{}: {e}", path.display()))
+            })?;
+            for line in StdBufReader::new(f).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+                let url = v.get("url").and_then(Value::as_str).unwrap_or("");
+                if url.is_empty() {
+                    continue;
+                }
+                match kind {
+                    "visited" => {
+                        if completed.insert(url.to_string())
+                            && v.get("status").and_then(Value::as_str) == Some("ok")
+                        {
+                            completed_ok += 1;
+                        }
+                    }
+                    "queued" => {
+                        let depth = v.get("depth").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        queued_raw.push((url.to_string(), depth));
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+
+        let mut pending: Vec<(Url, u32)> = Vec::new();
+        let mut seen_pending: HashSet<String> = HashSet::new();
+        for (raw, depth) in queued_raw {
+            if !completed.contains(&raw) && seen_pending.insert(raw.clone()) {
+                if let Ok(u) = Url::parse(&raw) {
+                    pending.push((u, depth));
+                }
+            }
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| {
+                ScrapeError::new(500, "state_write_failed", format!("{}: {e}", path.display()))
+            })?;
+        Ok((Self { file }, completed, pending, completed_ok))
+    }
+
+    fn record_queued(&mut self, key: &str, depth: u32) {
+        let line = json!({ "type": "queued", "url": key, "depth": depth }).to_string();
+        let _ = writeln!(self.file, "{line}");
+        let _ = self.file.flush();
+    }
+
+    fn record_visited(&mut self, key: &str, status: &str) {
+        let line = json!({ "type": "visited", "url": key, "status": status }).to_string();
+        let _ = writeln!(self.file, "{line}");
+        let _ = self.file.flush();
+    }
+}
+
 pub async fn crawl<F>(
     engine: Arc<Engine>,
     start: &str,
@@ -416,24 +505,48 @@ where
     let mut frontier: VecDeque<(Url, u32)> = VecDeque::new();
     let mut visited: HashSet<String> = HashSet::new();
     let mut robots_blocked = Vec::new();
+    let mut state_log: Option<StateLog> = None;
+    let mut resumed_skipped = 0usize;
+
+    if let Some(ref state_path) = opts.state_file {
+        let (log, completed, pending, completed_ok) = StateLog::load_and_open(state_path)?;
+        resumed_skipped = completed_ok;
+        for key in completed {
+            visited.insert(key);
+        }
+        for (u, depth) in pending {
+            let key = canonical(&u);
+            if visited.insert(key) {
+                frontier.push_back((u, depth));
+            }
+        }
+        state_log = Some(log);
+    }
 
     let enqueue = |url: Url,
                    depth: u32,
                    frontier: &mut VecDeque<(Url, u32)>,
                    visited: &mut HashSet<String>,
-                   blocked: &mut Vec<String>| {
+                   blocked: &mut Vec<String>,
+                   log: &mut Option<StateLog>| {
         let key = canonical(&url);
         if visited.contains(&key) {
             return;
         }
         if let Some(robot) = &robots.robot {
             if !robot.allowed(url.as_str()) {
-                visited.insert(key);
+                visited.insert(key.clone());
+                if let Some(l) = log.as_mut() {
+                    l.record_visited(&key, "robots_blocked");
+                }
                 blocked.push(url.to_string());
                 return;
             }
         }
-        visited.insert(key);
+        visited.insert(key.clone());
+        if let Some(l) = log.as_mut() {
+            l.record_queued(&key, depth);
+        }
         frontier.push_back((url, depth));
     };
 
@@ -444,14 +557,22 @@ where
             &mut frontier,
             &mut visited,
             &mut robots_blocked,
+            &mut state_log,
         );
     }
-    if opts.sitemap != "skip" {
+    if opts.sitemap != "skip" && resumed_skipped == 0 {
         let urls = sitemap_urls(&engine, &seed, &robots.sitemaps, limit * 4).await;
         for u in urls {
             if let Ok(parsed) = Url::parse(&u) {
                 if scope.allows(&parsed) {
-                    enqueue(parsed, 1, &mut frontier, &mut visited, &mut robots_blocked);
+                    enqueue(
+                        parsed,
+                        1,
+                        &mut frontier,
+                        &mut visited,
+                        &mut robots_blocked,
+                        &mut state_log,
+                    );
                 }
             }
         }
@@ -460,7 +581,7 @@ where
     let mut pages: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     let mut in_flight = FuturesUnordered::new();
-    let mut started = 0usize;
+    let mut started = resumed_skipped;
 
     loop {
         while in_flight.len() < concurrency && started < limit {
@@ -483,8 +604,12 @@ where
             break;
         };
 
+        let key = canonical(&url);
         match res {
             Ok((doc, links)) => {
+                if let Some(l) = state_log.as_mut() {
+                    l.record_visited(&key, "ok");
+                }
                 on_page(&doc);
                 pages.push(doc);
                 if depth < max_depth && opts.sitemap != "only" {
@@ -497,6 +622,7 @@ where
                                     &mut frontier,
                                     &mut visited,
                                     &mut robots_blocked,
+                                    &mut state_log,
                                 );
                             }
                         }
@@ -505,6 +631,9 @@ where
             }
             Err(e) => {
                 started = started.saturating_sub(1);
+                if let Some(l) = state_log.as_mut() {
+                    l.record_visited(&key, "error");
+                }
                 errors.push(json!({
                     "url": url.to_string(),
                     "code": e.code,
@@ -518,6 +647,7 @@ where
         pages,
         errors,
         robots_blocked,
+        resumed_skipped,
     })
 }
 

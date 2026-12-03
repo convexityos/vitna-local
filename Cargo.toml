@@ -1,6 +1,6 @@
 [package]
 name = "vitna-local"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Vitna Local: single-binary Rust web scraper, crawler, mapper, local Web API server, and native stdio MCP server with deterministic PII redaction and prompt-injection defense."
@@ -9,6 +9,7 @@ homepage = "https://vitna.ai/docs/web/local"
 readme = "README.md"
 keywords = ["crawler", "scraper", "markdown", "mcp", "vitna"]
 categories = ["command-line-utilities", "web-programming"]
+exclude = ["npm/**"]
 
 [lib]
 name = "vitna_local"

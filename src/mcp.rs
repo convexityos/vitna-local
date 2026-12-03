@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::crawl::{self, CrawlOptions, MapOptions};
+use crate::diff;
+use crate::extract::{self, ExtractOptions};
 use crate::scrape::{Engine, ScrapeOptions};
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -208,6 +210,38 @@ pub fn tool_definitions(cloud_enabled: bool) -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "extract_page",
+            "title": "Extract structured data from a web page locally",
+            "description": "Extract CSS selectors, JSON-LD, OpenGraph metadata, HTML tables, or optional BYOK/local LLM JSON Schema fields locally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "selectors": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "schema": { "type": "object" },
+                    "prompt": { "type": "string" },
+                    "includeTables": { "type": "boolean", "default": true }
+                },
+                "required": ["url"],
+                "additionalProperties": true
+            }
+        }),
+        json!({
+            "name": "diff_pages",
+            "title": "Structural Markdown diff between two URLs or snapshots locally",
+            "description": "Compute deterministic section-level and line-level Markdown diffs with similarity ratio, SHA-256 digests, and unified diff locally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "before": { "type": "string" },
+                    "after": { "type": "string" },
+                    "beforeUrl": { "type": "string" },
+                    "afterUrl": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
     ];
 
     if cloud_enabled {
@@ -238,20 +272,6 @@ pub fn tool_definitions(cloud_enabled: bool) -> Vec<Value> {
                         "urls": { "type": "array", "items": { "type": "string" } }
                     },
                     "required": ["claim"],
-                    "additionalProperties": true
-                }
-            }),
-            json!({
-                "name": "diff_pages",
-                "title": "Structural redline diff between two URLs or texts (Vitna Cloud)",
-                "description": "Compare two page snapshots with materiality scoring via Vitna Cloud.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "beforeUrl": { "type": "string" },
-                        "afterUrl": { "type": "string" },
-                        "mode": { "type": "string", "enum": ["prose", "pricing", "policy", "risk_factors"] }
-                    },
                     "additionalProperties": true
                 }
             }),
@@ -375,7 +395,65 @@ async fn call_tool(
                 Err(e) => err_tool(e.code, e.message),
             }
         }
-        "search_index" | "verify_claim" | "diff_pages" => {
+        "extract_page" => {
+            let Some(url) = args.get("url").and_then(Value::as_str).map(str::to_string) else {
+                return err_tool("invalid_arguments", "url is required.");
+            };
+            let scrape_opts: ScrapeOptions =
+                serde_json::from_value(args.clone()).unwrap_or_default();
+            let eopts: ExtractOptions = serde_json::from_value(args).unwrap_or_default();
+            match engine.fetch_html_and_markdown(&url, &scrape_opts).await {
+                Ok((final_url, raw_html, md)) => {
+                    match extract::extract_with_optional_llm(&final_url, &raw_html, &md, &eopts).await {
+                        Ok(res) => ok_tool(serde_json::to_value(res).unwrap_or_default()),
+                        Err(msg) => err_tool("extract_failed", msg),
+                    }
+                }
+                Err(e) => err_tool(e.code, e.message),
+            }
+        }
+        "diff_pages" => {
+            let scrape_opts = ScrapeOptions::default();
+            let (before_text, before_label) =
+                if let Some(b) = args.get("before").and_then(Value::as_str) {
+                    (b.to_string(), "before".to_string())
+                } else if let Some(u) = args.get("beforeUrl").and_then(Value::as_str) {
+                    match engine.scrape(u, &scrape_opts).await {
+                        Ok(doc) => (
+                            doc.get("markdown")
+                                .or_else(|| doc.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            u.to_string(),
+                        ),
+                        Err(e) => return err_tool(e.code, e.message),
+                    }
+                } else {
+                    return err_tool("invalid_arguments", "before or beforeUrl is required.");
+                };
+            let (after_text, after_label) =
+                if let Some(a) = args.get("after").and_then(Value::as_str) {
+                    (a.to_string(), "after".to_string())
+                } else if let Some(u) = args.get("afterUrl").and_then(Value::as_str) {
+                    match engine.scrape(u, &scrape_opts).await {
+                        Ok(doc) => (
+                            doc.get("markdown")
+                                .or_else(|| doc.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            u.to_string(),
+                        ),
+                        Err(e) => return err_tool(e.code, e.message),
+                    }
+                } else {
+                    return err_tool("invalid_arguments", "after or afterUrl is required.");
+                };
+            let rep = diff::diff_markdown(&before_text, &after_text, &before_label, &after_label);
+            ok_tool(serde_json::to_value(rep).unwrap_or_default())
+        }
+        "search_index" | "verify_claim" => {
             if !engine.cloud().enabled {
                 return err_tool(
                     "cloud_disabled",
@@ -384,8 +462,7 @@ async fn call_tool(
             }
             let route = match name {
                 "search_index" => "/v1/search",
-                "verify_claim" => "/v1/verify",
-                _ => "/v1/diff",
+                _ => "/v1/verify",
             };
             let Some(api_key) = engine.cloud().api_key.as_deref() else {
                 return err_tool("missing_cloud_key", "VITNA_API_KEY is not set.");
