@@ -14,6 +14,7 @@ use serde_json::json;
 use vitna_local::bench;
 use vitna_local::crawl::{self, CrawlOptions, MapOptions};
 use vitna_local::diff;
+use vitna_local::documents::{OcrConfig, DEFAULT_OCR_MAX_PAGES, DEFAULT_OCR_TIMEOUT_MS};
 use vitna_local::extract::{self, ExtractOptions, LlmConfig};
 use vitna_local::guard::NetworkPolicy;
 use vitna_local::init;
@@ -72,6 +73,18 @@ struct Cli {
     /// Override User-Agent header.
     #[arg(long, env = "VITNA_LOCAL_USER_AGENT", global = true)]
     user_agent: Option<String>,
+
+    /// Opt-in absolute path to a local OCR executable for scanned image-only PDFs.
+    #[arg(long, env = "VITNA_LOCAL_OCR_CMD", global = true)]
+    ocr_cmd: Option<PathBuf>,
+
+    /// Timeout in milliseconds for each local --ocr-cmd invocation.
+    #[arg(long, env = "VITNA_LOCAL_OCR_TIMEOUT_MS", default_value_t = DEFAULT_OCR_TIMEOUT_MS, global = true)]
+    ocr_timeout_ms: u64,
+
+    /// Maximum pages passed to --ocr-cmd for scanned PDFs.
+    #[arg(long, env = "VITNA_LOCAL_OCR_MAX_PAGES", default_value_t = DEFAULT_OCR_MAX_PAGES, global = true)]
+    ocr_max_pages: usize,
 
     #[command(subcommand)]
     command: Commands,
@@ -228,6 +241,9 @@ enum Commands {
         /// Additional Host headers to accept.
         #[arg(long)]
         allowed_host: Vec<String>,
+        /// Optional SQLite database file path for durable crawl job persistence across restarts.
+        #[arg(long, env = "VITNA_LOCAL_DB")]
+        db: Option<PathBuf>,
     },
 
     /// Run the native Rust MCP server over stdio (no Node.js required).
@@ -268,6 +284,13 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), String> {
     let cloud = CloudConfig::default();
+    let ocr = match cli.ocr_cmd {
+        Some(cmd) => Some(
+            OcrConfig::new(cmd, cli.ocr_timeout_ms, cli.ocr_max_pages)
+                .map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
 
     match cli.command {
         Commands::Init {
@@ -302,6 +325,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             token,
             allow_private,
             allowed_host,
+            db,
         } => {
             let policy = if allow_private && !cli.public_only {
                 NetworkPolicy::AllowPrivate
@@ -313,6 +337,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 user_agent: cli.user_agent,
                 browser: cli.browser.into(),
                 cloud: cloud.clone(),
+                ocr,
             })?);
             let addr = SocketAddr::new(host, port);
             serve::run(
@@ -322,6 +347,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     token,
                     allowed_hosts: allowed_host,
                     cloud,
+                    db_path: db,
                 },
             )
             .await
@@ -337,6 +363,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 user_agent: cli.user_agent,
                 browser: cli.browser.into(),
                 cloud,
+                ocr,
             })?);
             mcp::run_stdio(engine).await
         }
@@ -363,6 +390,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 user_agent: cli.user_agent,
                 browser: cli.browser.into(),
                 cloud,
+                ocr,
             })?;
             let opts = ScrapeOptions {
                 format: Some(format),
@@ -427,6 +455,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 user_agent: cli.user_agent,
                 browser: cli.browser.into(),
                 cloud,
+                ocr,
             })?);
             let opts = CrawlOptions {
                 limit,
@@ -553,6 +582,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 user_agent: cli.user_agent,
                 browser: cli.browser.into(),
                 cloud,
+                ocr,
             })?;
             let mut sel_map = BTreeMap::new();
             for item in selectors {
@@ -610,6 +640,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 user_agent: cli.user_agent,
                 browser: cli.browser.into(),
                 cloud,
+                ocr,
             })?;
             let before_md = load_diff_input(&engine, &before).await?;
             let after_md = load_diff_input(&engine, &after).await?;
@@ -642,6 +673,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 user_agent: cli.user_agent,
                 browser: cli.browser.into(),
                 cloud,
+                ocr,
             })?);
             let opts = MapOptions {
                 search,

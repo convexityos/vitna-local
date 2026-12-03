@@ -13,6 +13,7 @@ pub mod mem;
 pub mod safety;
 pub mod scrape;
 pub mod serve;
+pub mod store;
 
 #[cfg(test)]
 mod integration_tests {
@@ -117,6 +118,7 @@ mod integration_tests {
                     base_url: String::new(),
                     api_key: None,
                 },
+                ocr: None,
             })
             .unwrap(),
         )
@@ -224,6 +226,7 @@ mod integration_tests {
                 base_url: String::new(),
                 api_key: None,
             },
+            db_path: None,
         };
         let router = serve::build_router(engine.clone(), &serve_cfg);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -365,5 +368,343 @@ mod integration_tests {
         assert_eq!(rep.pages_crawled, 100);
         assert_eq!(rep.errors, 0);
         assert!(rep.verified);
+    }
+
+    #[tokio::test]
+    async fn serve_sqlite_db_persists_jobs_across_server_restart() {
+        let (base, fixture_server) = spawn_fixture_site().await;
+        let db_path = std::env::temp_dir().join(format!(
+            "vitna-serve-restart-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+
+        let client = reqwest::Client::new();
+        let (job_id, created_at, updated_at) = {
+            let engine = local_engine();
+            let serve_cfg = ServeConfig {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                allowed_hosts: Vec::new(),
+                cloud: CloudConfig {
+                    enabled: false,
+                    base_url: String::new(),
+                    api_key: None,
+                },
+                db_path: Some(db_path.clone()),
+            };
+            let router = serve::try_build_router(engine, &serve_cfg).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_addr = listener.local_addr().unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let api_server = tokio::spawn(async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+
+            let st: Value = client
+                .get(format!("http://{api_addr}/v1/status"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(st["storage"], "sqlite");
+            assert_eq!(st["capabilities"]["durableJobs"], true);
+
+            let started: Value = client
+                .post(format!("http://{api_addr}/v1/crawl"))
+                .json(&json!({
+                    "url": format!("{base}/"),
+                    "crawlEntireDomain": true,
+                    "maxConcurrency": 4,
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let job_id = started["id"].as_str().unwrap().to_string();
+
+            let mut done = json!({});
+            for _ in 0..100 {
+                done = client
+                    .get(format!("http://{api_addr}/v1/jobs/{job_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if done["status"] == "completed" || done["status"] == "failed" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            assert_eq!(done["status"], "completed");
+            assert_eq!(done["counts"]["completed"], 3);
+            let created_at = done["createdAt"].as_str().unwrap().to_string();
+            let updated_at = done["updatedAt"].as_str().unwrap().to_string();
+
+            // Gracefully stop server instance #1 and drop its state completely.
+            let _ = shutdown_tx.send(());
+            let _ = api_server.await;
+            (job_id, created_at, updated_at)
+        };
+
+        // Start a brand-new server instance #2 against the same SQLite DB path.
+        {
+            let engine2 = local_engine();
+            let serve_cfg2 = ServeConfig {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                allowed_hosts: Vec::new(),
+                cloud: CloudConfig {
+                    enabled: false,
+                    base_url: String::new(),
+                    api_key: None,
+                },
+                db_path: Some(db_path.clone()),
+            };
+            let router2 = serve::try_build_router(engine2, &serve_cfg2).unwrap();
+            let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_addr2 = listener2.local_addr().unwrap();
+            let (shutdown_tx2, shutdown_rx2) = tokio::sync::oneshot::channel::<()>();
+            let api_server2 = tokio::spawn(async move {
+                let _ = axum::serve(listener2, router2)
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx2.await;
+                    })
+                    .await;
+            });
+
+            // Read the pre-restart job cleanly from the new server instance.
+            let restored: Value = client
+                .get(format!("http://{api_addr2}/v1/jobs/{job_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(restored["id"], job_id);
+            assert_eq!(restored["status"], "completed");
+            assert_eq!(restored["createdAt"], created_at);
+            assert_eq!(restored["updatedAt"], updated_at);
+            assert_eq!(restored["counts"]["completed"], 3);
+            assert_eq!(restored["counts"]["failed"], 1);
+            assert_eq!(restored["discovery"]["robotsBlocked"], 1);
+            assert_eq!(restored["pages"].as_array().unwrap().len(), 3);
+
+            // Verify SQLite pagination and includeContent=false after restart.
+            let paged: Value = client
+                .get(format!(
+                    "http://{api_addr2}/v1/jobs/{job_id}?offset=1&limit=1&includeContent=false"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(paged["pages"].as_array().unwrap().len(), 1);
+            assert!(paged["pages"][0].get("markdown").is_none());
+            assert_eq!(paged["pagination"]["offset"], 1);
+            assert_eq!(paged["pagination"]["total"], 3);
+            assert_eq!(paged["pagination"]["nextOffset"], 2);
+
+            let _ = shutdown_tx2.send(());
+            let _ = api_server2.await;
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+        fixture_server.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_and_scrape_local_ocr_bridge_end_to_end() {
+        let scanned_pdf = Arc::new(crate::documents::test_helpers::build_test_pdf(&[None, None]));
+        let digital_pdf = Arc::new(crate::documents::test_helpers::build_test_pdf(&[Some(
+            "Quarterly Revenue Summary",
+        )]));
+
+        let scanned_clone = scanned_pdf.clone();
+        let digital_clone = digital_pdf.clone();
+        let pdf_app = Router::new()
+            .route(
+                "/scanned.pdf",
+                get(move || {
+                    let bytes = scanned_clone.clone();
+                    async move {
+                        (
+                            [(header::CONTENT_TYPE, "application/pdf")],
+                            bytes.as_ref().clone(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/digital.pdf",
+                get(move || {
+                    let bytes = digital_clone.clone();
+                    async move {
+                        (
+                            [(header::CONTENT_TYPE, "application/pdf")],
+                            bytes.as_ref().clone(),
+                        )
+                    }
+                }),
+            );
+
+        let pdf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pdf_addr = pdf_listener.local_addr().unwrap();
+        let pdf_server = tokio::spawn(async move {
+            let _ = axum::serve(pdf_listener, pdf_app).await;
+        });
+
+        // 1. Scanned PDF via serve /v1/read with --ocr-cmd enabled.
+        let ocr_ok = crate::documents::OcrConfig::new(
+            crate::documents::test_helpers::mock_ocr_ok_bin(),
+            10_000,
+            10,
+        )
+        .unwrap();
+        let engine_ok = Arc::new(
+            Engine::new(EngineConfig {
+                policy: NetworkPolicy::AllowPrivate,
+                user_agent: None,
+                browser: BrowserMode::Never,
+                cloud: CloudConfig {
+                    enabled: false,
+                    base_url: String::new(),
+                    api_key: None,
+                },
+                ocr: Some(ocr_ok),
+            })
+            .unwrap(),
+        );
+        let serve_cfg = ServeConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            token: None,
+            allowed_hosts: Vec::new(),
+            cloud: CloudConfig {
+                enabled: false,
+                base_url: String::new(),
+                api_key: None,
+            },
+            db_path: None,
+        };
+        let router = serve::try_build_router(engine_ok, &serve_cfg).unwrap();
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let api_server = tokio::spawn(async move {
+            let _ = axum::serve(api_listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let st: Value = client
+            .get(format!("http://{api_addr}/v1/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["ocrAvailable"], true);
+        assert_eq!(st["capabilities"]["localOcr"], true);
+
+        let scanned_resp: Value = client
+            .post(format!("http://{api_addr}/v1/read"))
+            .json(&json!({ "url": format!("http://{pdf_addr}/scanned.pdf") }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scanned_resp["ocr"]["used"], true);
+        assert_eq!(scanned_resp["ocr"]["engine"], "mock-tesseract");
+        assert_eq!(scanned_resp["ocr"]["pages"], 2);
+        assert_eq!(scanned_resp["metadata"]["pagesNeedingOcr"], 0);
+        assert!(scanned_resp["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("OCR extracted page 1"));
+        assert!(scanned_resp["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("OCR extracted page 2"));
+
+        api_server.abort();
+
+        // 2. Digital PDF skips --ocr-cmd (pointing at failing helper proves it is never called).
+        let ocr_fail = crate::documents::OcrConfig::new(
+            crate::documents::test_helpers::mock_ocr_fail_bin(),
+            10_000,
+            10,
+        )
+        .unwrap();
+        let engine_digital = Engine::new(EngineConfig {
+            policy: NetworkPolicy::AllowPrivate,
+            user_agent: None,
+            browser: BrowserMode::Never,
+            cloud: CloudConfig {
+                enabled: false,
+                base_url: String::new(),
+                api_key: None,
+            },
+            ocr: Some(ocr_fail),
+        })
+        .unwrap();
+        let digital_doc = engine_digital
+            .scrape(
+                &format!("http://{pdf_addr}/digital.pdf"),
+                &ScrapeOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(digital_doc["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Quarterly Revenue Summary"));
+        assert!(digital_doc.get("ocr").is_none());
+        assert_eq!(digital_doc["metadata"]["pagesNeedingOcr"], 0);
+
+        // 3. Slow --ocr-cmd fails cleanly with 504 ocr_timeout.
+        let ocr_slow = crate::documents::OcrConfig::new(
+            crate::documents::test_helpers::mock_ocr_slow_bin(),
+            200,
+            5,
+        )
+        .unwrap();
+        let engine_slow = Engine::new(EngineConfig {
+            policy: NetworkPolicy::AllowPrivate,
+            user_agent: None,
+            browser: BrowserMode::Never,
+            cloud: CloudConfig {
+                enabled: false,
+                base_url: String::new(),
+                api_key: None,
+            },
+            ocr: Some(ocr_slow),
+        })
+        .unwrap();
+        let err = engine_slow
+            .scrape(
+                &format!("http://{pdf_addr}/scanned.pdf"),
+                &ScrapeOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 504);
+        assert_eq!(err.code, "ocr_timeout");
+
+        pdf_server.abort();
     }
 }
