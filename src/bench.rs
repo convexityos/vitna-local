@@ -115,6 +115,7 @@ pub async fn run_bench(pages: usize, concurrency: usize) -> Result<BenchReport, 
             base_url: String::new(),
             api_key: None,
         },
+        ocr: None,
     })?);
 
     // Warmup one single request to initialize TLS/allocator pools outside timed window.

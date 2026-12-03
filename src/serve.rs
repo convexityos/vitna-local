@@ -1,10 +1,12 @@
 //! `vitna-local serve`: serves Vitna Web API v1 routes locally on localhost:8790
 //! with zero API key needed on loopback, Host header DNS-rebinding protection,
-//! in-memory async crawl jobs, and optional cloud proxy forwarding to web.vitna.ai
-//! for hosted-only endpoints (/v1/search, /v1/sources, /v1/verify, /v1/diff, etc.).
+//! in-memory or optional WAL-journaled SQLite (`--db`) async crawl jobs, and
+//! optional cloud proxy forwarding to web.vitna.ai for hosted-only endpoints
+//! (/v1/search, /v1/sources, /v1/verify, etc.).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,7 @@ use crate::diff;
 use crate::extract::{self, ExtractOptions};
 use crate::mem;
 use crate::scrape::{CloudConfig, Engine, ScrapeOptions};
+use crate::store::JobStore;
 
 const JOB_TTL: Duration = Duration::from_secs(60 * 60);
 
@@ -35,19 +38,21 @@ struct Job {
     created_at: String,
     updated_at: String,
     pages: Vec<Value>,
+    page_count: usize,
     errors: Vec<Value>,
     robots_blocked: Vec<String>,
     created_inst: Instant,
     task: Option<tokio::task::AbortHandle>,
 }
 
-type Jobs = Mutex<HashMap<String, Arc<Mutex<Job>>>>;
+type Jobs = Arc<Mutex<HashMap<String, Arc<Mutex<Job>>>>>;
 
 pub struct ServeConfig {
     pub addr: SocketAddr,
     pub token: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub cloud: CloudConfig,
+    pub db_path: Option<PathBuf>,
 }
 
 struct AppState {
@@ -57,6 +62,7 @@ struct AppState {
     cloud: CloudConfig,
     cloud_client: reqwest::Client,
     jobs: Jobs,
+    store: Option<Arc<JobStore>>,
 }
 
 fn error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -148,12 +154,16 @@ async fn healthz() -> impl IntoResponse {
 
 async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let m = mem::current_memory();
+    let durable = state.store.is_some();
+    let local_ocr = state.engine.has_ocr();
     Json(json!({
         "service": "vitna-local",
         "version": env!("CARGO_PKG_VERSION"),
         "mode": "local",
+        "storage": if durable { "sqlite" } else { "memory" },
         "browserAvailable": state.engine.has_browser(),
         "browserSlots": state.engine.browser_slots(),
+        "ocrAvailable": local_ocr,
         "cloudEnabled": state.cloud.enabled,
         "capabilities": {
             "read": true,
@@ -166,6 +176,8 @@ async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "piiRedaction": true,
             "injectionGuard": true,
             "pdfAndOffice": true,
+            "localOcr": local_ocr,
+            "durableJobs": durable,
             "cloudProxy": state.cloud.enabled,
         },
         "memory": {
@@ -296,13 +308,21 @@ async fn handle_crawl_start(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CrawlBody>,
 ) -> Response {
-    prune_expired_jobs(&state.jobs);
+    if state.store.is_none() {
+        prune_expired_jobs(&state.jobs);
+    }
     if let Err(e) = crate::scrape::parse_url(&body.url) {
         return error_response(StatusCode::BAD_REQUEST, e.code, e.message);
     }
 
     let id = uuid::Uuid::new_v4().to_string();
     let now_iso = Utc::now().to_rfc3339();
+    if let Some(ref store) = state.store {
+        if let Err(e) = store.insert_job(&id, &body.url, "running", &now_iso, &now_iso) {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e);
+        }
+    }
+
     let job = Arc::new(Mutex::new(Job {
         id: id.clone(),
         url: body.url.clone(),
@@ -310,6 +330,7 @@ async fn handle_crawl_start(
         created_at: now_iso.clone(),
         updated_at: now_iso.clone(),
         pages: Vec::new(),
+        page_count: 0,
         errors: Vec::new(),
         robots_blocked: Vec::new(),
         created_inst: Instant::now(),
@@ -317,25 +338,39 @@ async fn handle_crawl_start(
     }));
 
     let job_for_task = job.clone();
+    let jobs_map = state.jobs.clone();
+    let store_for_task = state.store.clone();
+    let job_id_for_task = id.clone();
     let engine = state.engine.clone();
     let start_url = body.url.clone();
     let opts = body.opts.clone();
     let handle = tokio::spawn(async move {
         let res = crawl::crawl(engine, &start_url, &opts, |doc| {
-            if let Ok(mut g) = job_for_task.lock() {
-                g.pages.push(doc.clone());
-                g.updated_at = Utc::now().to_rfc3339();
+            let ts = Utc::now().to_rfc3339();
+            let seq = if let Ok(mut g) = job_for_task.lock() {
+                let seq = g.page_count;
+                g.page_count += 1;
+                if store_for_task.is_none() {
+                    g.pages.push(doc.clone());
+                }
+                g.updated_at = ts.clone();
+                seq
+            } else {
+                return;
+            };
+            if let Some(ref store) = store_for_task {
+                let _ = store.append_page(&job_id_for_task, seq, doc, &ts);
             }
         })
         .await;
 
-        if let Ok(mut g) = job_for_task.lock() {
-            if g.status != "cancelled" {
+        let final_update = if let Ok(mut g) = job_for_task.lock() {
+            let update = if g.status != "cancelled" {
                 match res {
                     Ok(outcome) => {
                         g.errors = outcome.errors;
                         g.robots_blocked = outcome.robots_blocked;
-                        g.status = if g.pages.is_empty() && !g.errors.is_empty() {
+                        g.status = if g.page_count == 0 && !g.errors.is_empty() {
                             "failed"
                         } else {
                             "completed"
@@ -351,8 +386,34 @@ async fn handle_crawl_start(
                     }
                 }
                 g.updated_at = Utc::now().to_rfc3339();
-            }
+                Some((
+                    g.status,
+                    g.errors.clone(),
+                    g.robots_blocked.clone(),
+                    g.updated_at.clone(),
+                ))
+            } else {
+                None
+            };
             g.task = None;
+            update
+        } else {
+            None
+        };
+
+        if let Some(ref store) = store_for_task {
+            if let Some((status, errors, robots_blocked, updated_at)) = final_update {
+                let _ = store.finish_job(
+                    &job_id_for_task,
+                    status,
+                    &errors,
+                    &robots_blocked,
+                    &updated_at,
+                );
+            }
+            if let Ok(mut map) = jobs_map.lock() {
+                map.remove(&job_id_for_task);
+            }
         }
     });
 
@@ -381,6 +442,19 @@ async fn handle_crawl_start(
         .into_response()
 }
 
+fn filter_page_content(page: &Value, include_content: bool) -> Value {
+    if include_content {
+        page.clone()
+    } else {
+        let mut m = page.as_object().cloned().unwrap_or_default();
+        m.remove("content");
+        m.remove("markdown");
+        m.remove("html");
+        m.remove("rawHtml");
+        Value::Object(m)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JobQuery {
@@ -394,6 +468,64 @@ async fn handle_job_get(
     Path(id): Path<String>,
     Query(q): Query<JobQuery>,
 ) -> Response {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let include_content = q.include_content.unwrap_or(true);
+
+    if let Some(ref store) = state.store {
+        let requested_offset = q.offset.unwrap_or(0);
+        let stored = match store.get_job_slice(&id, requested_offset, limit) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "crawl_not_found",
+                    "Crawl job not found.",
+                );
+            }
+            Err(e) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e);
+            }
+        };
+        let offset = requested_offset.min(stored.total_pages);
+        let slice: Vec<Value> = stored
+            .pages
+            .iter()
+            .map(|p| filter_page_content(p, include_content))
+            .collect();
+        let end = offset + slice.len();
+        let next_offset = if end < stored.total_pages {
+            Some(end)
+        } else {
+            None
+        };
+        return Json(json!({
+            "id": stored.id,
+            "kind": "crawl",
+            "status": stored.status,
+            "url": stored.url,
+            "createdAt": stored.created_at,
+            "updatedAt": stored.updated_at,
+            "pages": slice,
+            "errors": stored.errors,
+            "counts": {
+                "completed": stored.total_pages,
+                "failed": stored.errors.len(),
+            },
+            "discovery": {
+                "robotsBlocked": stored.robots_blocked.len(),
+                "robotsBlockedUrls": stored.robots_blocked,
+            },
+            "pagination": {
+                "offset": offset,
+                "limit": limit,
+                "total": stored.total_pages,
+                "nextOffset": next_offset,
+            },
+            "source": "vitna-local",
+        }))
+        .into_response();
+    }
+
     prune_expired_jobs(&state.jobs);
     let job = state
         .jobs
@@ -405,23 +537,10 @@ async fn handle_job_get(
     };
     let g = job.lock().unwrap();
     let offset = q.offset.unwrap_or(0).min(g.pages.len());
-    let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let include_content = q.include_content.unwrap_or(true);
     let end = (offset + limit).min(g.pages.len());
     let slice: Vec<Value> = g.pages[offset..end]
         .iter()
-        .map(|p| {
-            if include_content {
-                p.clone()
-            } else {
-                let mut m = p.as_object().cloned().unwrap_or_default();
-                m.remove("content");
-                m.remove("markdown");
-                m.remove("html");
-                m.remove("rawHtml");
-                Value::Object(m)
-            }
-        })
+        .map(|p| filter_page_content(p, include_content))
         .collect();
     let next_offset = if end < g.pages.len() { Some(end) } else { None };
     Json(json!({
@@ -461,6 +580,40 @@ async fn handle_job_cancel(
         .lock()
         .ok()
         .and_then(|map| map.get(&id).cloned());
+    let now_iso = Utc::now().to_rfc3339();
+
+    if let Some(ref store) = state.store {
+        if let Some(ref live) = job {
+            if let Ok(mut g) = live.lock() {
+                if let Some(handle) = g.task.take() {
+                    handle.abort();
+                }
+                if g.status == "running" {
+                    g.status = "cancelled";
+                    g.updated_at = now_iso.clone();
+                }
+            }
+            if let Ok(mut map) = state.jobs.lock() {
+                map.remove(&id);
+            }
+        }
+        return match store.cancel_job(&id, &now_iso) {
+            Ok(Some(res)) => Json(json!({
+                "id": res.id,
+                "status": res.status,
+                "pages": res.pages,
+                "errors": res.errors,
+            }))
+            .into_response(),
+            Ok(None) => error_response(
+                StatusCode::NOT_FOUND,
+                "crawl_not_found",
+                "Crawl job not found.",
+            ),
+            Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e),
+        };
+    }
+
     let Some(job) = job else {
         return error_response(StatusCode::NOT_FOUND, "crawl_not_found", "Crawl job not found.");
     };
@@ -470,7 +623,7 @@ async fn handle_job_cancel(
     }
     if g.status == "running" {
         g.status = "cancelled";
-        g.updated_at = Utc::now().to_rfc3339();
+        g.updated_at = now_iso;
     }
     Json(json!({
         "id": g.id,
@@ -681,21 +834,26 @@ async fn handle_diff(
     (StatusCode::OK, Json(report)).into_response()
 }
 
-pub fn build_router(engine: Arc<Engine>, cfg: &ServeConfig) -> Router {
+pub fn try_build_router(engine: Arc<Engine>, cfg: &ServeConfig) -> Result<Router, String> {
+    let store = match cfg.db_path {
+        Some(ref path) => Some(Arc::new(JobStore::open(path)?)),
+        None => None,
+    };
     let cloud_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(45))
         .build()
-        .expect("reqwest cloud client");
+        .map_err(|e| format!("failed creating cloud client: {e}"))?;
     let state = Arc::new(AppState {
         engine,
         token: cfg.token.clone(),
         allowed_hosts: cfg.allowed_hosts.clone(),
         cloud: cfg.cloud.clone(),
         cloud_client,
-        jobs: Mutex::new(HashMap::new()),
+        jobs: Arc::new(Mutex::new(HashMap::new())),
+        store,
     });
 
-    Router::new()
+    Ok(Router::new()
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/v1/status", get(status))
@@ -710,7 +868,11 @@ pub fn build_router(engine: Arc<Engine>, cfg: &ServeConfig) -> Router {
         .route("/v1/jobs/{id}", delete(handle_job_cancel))
         .fallback(proxy_cloud)
         .layer(middleware::from_fn_with_state(state.clone(), gate))
-        .with_state(state)
+        .with_state(state))
+}
+
+pub fn build_router(engine: Arc<Engine>, cfg: &ServeConfig) -> Router {
+    try_build_router(engine, cfg).expect("failed building vitna-local serve router")
 }
 
 pub async fn run(engine: Arc<Engine>, cfg: ServeConfig) -> Result<(), String> {
@@ -720,14 +882,22 @@ pub async fn run(engine: Arc<Engine>, cfg: ServeConfig) -> Result<(), String> {
                 .into(),
         );
     }
-    let app = build_router(engine, &cfg);
+    let app = try_build_router(engine, &cfg)?;
     let listener = tokio::net::TcpListener::bind(cfg.addr)
         .await
         .map_err(|e| format!("failed to bind {}: {e}", cfg.addr))?;
-    eprintln!(
-        "vitna-local: serving Vitna Web API v1 on http://{}",
-        cfg.addr
-    );
+    if let Some(ref db_path) = cfg.db_path {
+        eprintln!(
+            "vitna-local: serving Vitna Web API v1 on http://{} (SQLite job store: {})",
+            cfg.addr,
+            db_path.display()
+        );
+    } else {
+        eprintln!(
+            "vitna-local: serving Vitna Web API v1 on http://{}",
+            cfg.addr
+        );
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

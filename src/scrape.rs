@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::browser::{needs_browser, BrowserPool};
-use crate::documents;
+use crate::documents::{self, DocumentError, OcrConfig, OcrError};
 use crate::fetch::{FetchError, FetchOptions, Fetcher};
 use crate::guard::NetworkPolicy;
 use crate::html::{self, HtmlOptions};
@@ -167,6 +167,7 @@ pub struct EngineConfig {
     pub user_agent: Option<String>,
     pub browser: BrowserMode,
     pub cloud: CloudConfig,
+    pub ocr: Option<OcrConfig>,
 }
 
 pub struct Engine {
@@ -175,6 +176,7 @@ pub struct Engine {
     default_browser_mode: BrowserMode,
     cloud: CloudConfig,
     cloud_client: reqwest::Client,
+    ocr: Option<OcrConfig>,
 }
 
 pub fn parse_url(raw: &str) -> Result<Url, ScrapeError> {
@@ -201,6 +203,9 @@ pub fn parse_url(raw: &str) -> Result<Url, ScrapeError> {
 
 impl Engine {
     pub fn new(cfg: EngineConfig) -> Result<Self, String> {
+        if let Some(ref ocr) = cfg.ocr {
+            documents::validate_ocr_cmd_path(&ocr.cmd).map_err(|e| e.to_string())?;
+        }
         let fetcher = Fetcher::new(cfg.policy, cfg.user_agent.as_deref())?;
         let browser = if cfg.browser == BrowserMode::Never {
             None
@@ -217,6 +222,7 @@ impl Engine {
             default_browser_mode: cfg.browser,
             cloud: cfg.cloud,
             cloud_client,
+            ocr: cfg.ocr,
         })
     }
 
@@ -230,6 +236,10 @@ impl Engine {
 
     pub fn has_browser(&self) -> bool {
         self.browser.is_some()
+    }
+
+    pub fn has_ocr(&self) -> bool {
+        self.ocr.is_some()
     }
 
     pub fn browser_slots(&self) -> usize {
@@ -361,11 +371,26 @@ impl Engine {
 
         // Check binary document formats (PDF, DOCX, XLSX, PPTX) by magic bytes / MIME.
         if let Some(kind) = documents::sniff(&fetched.body, mime.as_deref(), &fetched.final_url) {
-            let parsed_doc = documents::parse(&kind, &fetched.body)
-                .map_err(|e| ScrapeError::new(422, "document_parse_failed", e))?;
+            let parsed_doc = documents::parse_with_ocr(&kind, &fetched.body, self.ocr.as_ref())
+                .await
+                .map_err(|e| match e {
+                    DocumentError::Parse(m) => ScrapeError::new(422, "document_parse_failed", m),
+                    DocumentError::Ocr(OcrError::InvalidConfig(m)) => {
+                        ScrapeError::new(400, "invalid_ocr_config", m)
+                    }
+                    DocumentError::Ocr(OcrError::Timeout(m)) => {
+                        ScrapeError::new(504, "ocr_timeout", m)
+                    }
+                    DocumentError::Ocr(OcrError::OutputTooLarge(m)) => {
+                        ScrapeError::new(502, "ocr_output_too_large", m)
+                    }
+                    DocumentError::Ocr(OcrError::Execution(m) | OcrError::InvalidOutput(m)) => {
+                        ScrapeError::new(502, "ocr_failed", m)
+                    }
+                })?;
             if parsed_doc.pages_needing_ocr > 0 {
                 warnings.push(format!(
-                    "{} PDF page(s) contain no embedded text and need OCR (use hosted web.vitna.ai /v1/parse with ocr: \"auto\").",
+                    "{} PDF page(s) contain no embedded text and need OCR (pass --ocr-cmd <path> locally or use hosted web.vitna.ai /v1/parse with ocr: \"auto\").",
                     parsed_doc.pages_needing_ocr
                 ));
             }
@@ -384,6 +409,9 @@ impl Engine {
             obj.insert("source".into(), json!("vitna-local"));
             obj.insert("contentSha256".into(), json!(digest));
             obj.insert("links".into(), json!(Vec::<String>::new()));
+            if let Some(ref ocr) = parsed_doc.ocr {
+                obj.insert("ocr".into(), json!(ocr));
+            }
             obj.insert(
                 "metadata".into(),
                 json!({
