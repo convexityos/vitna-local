@@ -1,6 +1,6 @@
 {
   "name": "vitna-local",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Single-binary Apache-2.0 Rust web reader, concurrent crawler, local Vitna Web API v1 server, and native stdio MCP server.",
   "license": "Apache-2.0",
   "type": "module",

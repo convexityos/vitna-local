@@ -16,7 +16,7 @@ def _run_install_subcommand(args: Sequence[str]) -> int:
         prog="vitna-local-py install-binary",
         description="Download and SHA-256 verify the matching prebuilt vitna-local native binary.",
     )
-    parser.add_argument("--version", default=None, help="Release tag (e.g. v0.2.1 or latest)")
+    parser.add_argument("--version", default=None, help="Release tag (e.g. v0.3.0 or latest)")
     parser.add_argument("--dir", dest="dest_dir", default=None, help="Destination directory")
     parser.add_argument("--repo", default=None, help="GitHub repo slug")
     parser.add_argument("--base-url", default=None, help="Override release base URL")
