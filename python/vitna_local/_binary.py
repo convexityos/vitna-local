@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional, Tuple, Union
 
-PACKAGE_VERSION = "0.2.1"
+PACKAGE_VERSION = "0.3.0"
 DEFAULT_REPO = "convexityos/vitna-local"
 
 

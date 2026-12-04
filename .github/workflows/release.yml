@@ -132,4 +132,4 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" artifacts/* \
             --title "Vitna Local ${TAG}" \
-            --notes "Single-binary Apache-2.0 release of vitna-local ${TAG}: upgrades zip (9.9.0) and lopdf (0.47.0) to close all 4 transitive Dependabot advisories, adds a 32 MiB uncompressed Office ZIP entry limit, clears Rust 1.98 clippy warnings, and publishes same-machine head-to-head benchmarks against firecrawl-local 0.1.1. Verify archives against SHA256SUMS.txt."
+            --notes "Single-binary Apache-2.0 release of vitna-local ${TAG}: adds optional WAL-journaled SQLite crawl job persistence (serve --db), opt-in local PDF OCR bridge (--ocr-cmd / VITNA_LOCAL_OCR_CMD) with fail-closed path validation and strict timeout/output bounds, and a zero-dependency Python 3.9+ wrapper (python/ for pip install vitna-local) with VitnaLocalServer and SHA-256 verified binary installer. Verify archives against SHA256SUMS.txt."
