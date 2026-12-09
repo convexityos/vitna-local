@@ -1,0 +1,65 @@
+name: Release vitna-local to npm
+
+# Publishes the zero-dependency CLI launcher (`npm/`, package `vitna-local`)
+# to npm using npm OIDC Trusted Publishing (no stored tokens).
+#
+# Configure Trusted Publishing on npmjs.com for package `vitna-local`:
+#   Organization / user: convexityos
+#   Repository:          vitna-local
+#   Workflow filename:   release-npm.yml
+#   Environment:         (leave blank)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  release:
+    name: Validate and publish vitna-local to npm via OIDC
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify npm supports OIDC trusted publishing
+        run: |
+          have=$(npm --version)
+          floor=11.5.1
+          if [ "$(printf '%s\n%s\n' "$have" "$floor" | sort -V | head -1)" != "$floor" ]; then
+            echo "npm $have cannot use trusted publishing; $floor is the floor" >&2
+            exit 1
+          fi
+          echo "npm $have supports OIDC trusted publishing"
+
+      - name: Verify tag matches npm/package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tagged="${GITHUB_REF_NAME#v}"
+          declared=$(node -p "require('./npm/package.json').version")
+          if [ "$tagged" != "$declared" ]; then
+            echo "Tag version $tagged disagrees with npm/package.json version $declared" >&2
+            exit 1
+          fi
+          echo "Releasing vitna-local@$declared to npm"
+
+      - name: Syntax-check launcher script
+        run: node --check npm/bin/vitna-local.mjs
+
+      - name: Preview published tarball
+        working-directory: npm
+        run: npm pack --dry-run
+
+      - name: Publish to npm
+        working-directory: npm
+        run: npm publish --access public
