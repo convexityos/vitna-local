@@ -1,5 +1,11 @@
 # Vitna Local
 
+[![CI](https://github.com/convexityos/vitna-local/actions/workflows/ci.yml/badge.svg)](https://github.com/convexityos/vitna-local/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/vitna-local?style=flat-square)](https://www.npmjs.com/package/vitna-local)
+[![PyPI](https://img.shields.io/pypi/v/vitna-local?style=flat-square)](https://pypi.org/project/vitna-local/)
+[![Release](https://img.shields.io/github/v/release/convexityos/vitna-local?style=flat-square)](https://github.com/convexityos/vitna-local/releases)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=flat-square)](LICENSE)
+
 Single-binary Rust web scraper, concurrent crawler, site mapper, local Vitna Web API v1 server, and native stdio MCP server. Licensed under **Apache-2.0**.
 
 There is no database, queue, Docker stack, or Node.js runtime required. Plain HTTP/2 fetches, HTML-to-Markdown conversion, PDF/Office extraction, deterministic PII redaction, prompt-injection stripping, SHA-256 content digests, and MCP tool serving all run in one native binary.
@@ -9,6 +15,10 @@ There is no database, queue, Docker stack, or Node.js runtime required. Plain HT
 Prebuilt SHA-256 verified single binaries are published on [GitHub Releases](https://github.com/convexityos/vitna-local/releases) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`):
 
 ```bash
+# Zero-install launcher via npm (downloads SHA-256 verified binary on first run)
+npx -y vitna-local --version
+npx -y vitna-local mcp
+
 # Homebrew (macOS and Linux)
 brew install convexityos/tap/vitna-local
 
