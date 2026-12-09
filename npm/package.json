@@ -6,7 +6,8 @@
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/convexityos/vitna-local.git"
+    "url": "git+https://github.com/convexityos/vitna-local.git",
+    "directory": "npm"
   },
   "homepage": "https://vitna.ai/local",
   "bugs": {
@@ -16,7 +17,7 @@
     "node": ">=18.17"
   },
   "bin": {
-    "vitna-local": "./bin/vitna-local.mjs"
+    "vitna-local": "bin/vitna-local.mjs"
   },
   "files": [
     "bin/vitna-local.mjs",
